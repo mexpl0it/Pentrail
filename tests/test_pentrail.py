@@ -602,6 +602,60 @@ class TestCommands(unittest.TestCase):
         self.assertEqual(p.returncode, 3)
         self.assertIn("halted", (p.stdout + p.stderr).lower())
 
+    def test_vectors_are_grouped_by_status(self):
+        sb = self.sb
+        run = lambda *a: sb.run(*a, check=True, cwd=sb.project)
+        for desc, ty in (("SQL injection in /search.php", "sqli"), ("Anonymous FTP", "ftp"), ("SMB signing off", "smb")):
+            run("vector", "add", desc, "-t", ty)
+        ids = {v["desc"]: v["id"] for v in sb.state()["vectors"]}
+        run("vector", "working", str(ids["Anonymous FTP"]))
+        run("vector", "dead", str(ids["SMB signing off"]))
+        out = run("vectors").stdout
+        heads = [l.strip() for l in out.splitlines() if re.match(r"^(Open|Working|Dead|Done) \d+$", l.strip())]
+        self.assertEqual(heads, ["Open 1", "Working 1", "Dead 1"], out)
+        self.assertLess(out.index("Open 1"), out.index("SQL injection"))
+        self.assertLess(out.index("Dead 1"), out.index("SMB signing off"))
+        dead = run("vectors", "--status", "dead").stdout
+        self.assertIn("SMB signing off", dead)
+        self.assertNotIn("Anonymous FTP", dead)
+        none = run("vectors", "--status", "done")
+        self.assertEqual(none.returncode, 0)
+        self.assertNotIn("SQL injection", none.stdout + none.stderr)
+        self.assertIn("SQL injection", run("vectors", "sqli").stdout, "the type filter stays")
+        self.assertNotIn("Anonymous FTP", run("vectors", "sqli").stdout)
+
+    def test_status_shows_the_halt_the_gates_and_what_runs(self):
+        sb = self.sb
+        run = lambda *a: sb.run(*a, check=True, cwd=sb.project)
+        rows = lambda: [l for l in run("status").stdout.splitlines() if l.startswith("\u2502")]
+        row = lambda key: next((l for l in rows() if re.match(r"\u2502\s*%s\b" % key, l)), "")
+        self.assertIn("exploitation off", row("gates"))
+        self.assertIn("nothing running", row("now"))
+        run("gate", "vuln_scripts", "allow")
+        self.assertIn("allow: vuln_scripts", row("gates"))
+        running = sb.project / ".pentrail-running.json"                  # a live process on the list
+        running.write_text(json.dumps({str(os.getpid()): {"cmd": "nikto -h http://10.10.10.5", "via": "pete",
+                                       "since": "2026-12-17 14:02:11", "source": "shot", "label": "nikto"}}))
+        now = row("now")
+        for part in ("nikto", "pete", "14:02"):
+            self.assertIn(part, now)
+        running.unlink()
+        run("panic", "-m", "lab reset")
+        first = rows()[0]
+        self.assertTrue(first.lstrip("\u2502 ").startswith("HALTED"), first)
+        self.assertIn("lab reset", first)
+        self.assertIn("panic --clear", first)
+        st = sb.state()
+        st["halted"] = {"at": st["halted"]["at"]}                        # an older record: no by, no reason
+        (sb.project / "state.json").write_text(json.dumps(st))
+        self.assertTrue(rows()[0].lstrip("\u2502 ").startswith("HALTED"))
+        run("panic", "--clear")
+        self.assertFalse(rows()[0].lstrip("\u2502 ").startswith("HALTED"))
+        scope = sb.project / "0-scope" / "scope.md"
+        scope.write_text(re.sub(r"<!-- pentrail:rules -->.*?<!-- pentrail:end rules -->", "", scope.read_text(), flags=re.S))
+        self.assertIn("exploitation off", row("gates"), "no rules block: the defaults")
+        self.assertNotIn("usage:", run("help", "status").stdout)
+
     def test_panic_sets_the_halt_before_the_vpn_goes_down(self):
         import argparse
         sb = self.sb
@@ -777,6 +831,65 @@ class TestCommands(unittest.TestCase):
         self.assertEqual(act.returncode, 3, "an actor cannot change the tester's steps")
         sb.run("step", "rm", "S1", check=True, cwd=sb.project)
         self.assertEqual(sb.state()["steps"], [])
+
+    def test_runs_splits_a_round_number_used_again(self):
+        sb = self.sb
+        st = sb.state()
+        for i, why in enumerate(("round 1: ports", "round 1: versions", "round 2: web", "round 1: smb")):
+            st["commands"].append({"id": 40 + i, "cmd": f"nmap -p{i} 10.10.10.5", "prog": "nmap", "rc": 0,
+                                   "ts": f"2030-01-0{i + 1} 10:00:00", "phase": "enum", "hosts": ["10.10.10.5"],
+                                   "file": f"1-enum/evidence/s{i}.txt", "via": "pete", "why": why})
+        (sb.project / "state.json").write_text(json.dumps(st))
+        lines = [l for l in sb.run("runs", check=True, cwd=sb.project).stdout.splitlines() if "PeTe round" in l]
+        self.assertEqual(len(lines), 3, "\n".join(lines))            # a new session's 'round 1' is a new round
+        self.assertIn("#43", lines[0])
+        self.assertIn("#40-#41", lines[2])
+
+    def test_runs_lists_rounds_and_captures(self):
+        sb = self.sb
+        run = lambda *a, **k: sb.run(*a, check=True, cwd=sb.project, **k)
+        run("shot", "-q", "--", "nmap", "-sV", "10.10.10.5")
+        run("round", "10.10.10.5", "--go")                              # a round of yours, recorded in state
+        mine = sb.state()["rounds"][0]["ids"]
+        self.assertTrue(mine, "the round ran at least one step")
+        run("cred", "add", "svc:Winter2024!")
+        pete = {"PENTRAIL_ACTOR": "pete"}
+        run("shot", "-q", "--why", "round 1: versions again", "--", "nmap", "-sV", "-p22", "10.10.10.5", env=pete)
+        run("shot", "-q", "--why", "round 1: shares as svc with Winter2024!", "--",
+            "netexec", "smb", "10.10.10.5", "-u", "svc", "-p", "Winter2024!", env=pete)
+        st = sb.state()
+        a, b = [c["id"] for c in st["commands"][-2:]]
+        st["rounds"].append({"n": 2, "host": "10.10.10.5", "ts": "2030-01-01 09:00:00", "by": "", "ids": [],
+                             "stopped": True, "steps": [{"n": 1, "title": "UDP", "line": "sudo nmap -sU 10.10.10.5",
+                                                         "kind": "ask", "outcome": "not reached"}]})
+        nid = max(c["id"] for c in st["commands"]) + 1
+        for i, cmd in enumerate(("curl -s http://10.10.10.5/", "feroxbuster -u http://10.10.10.5")):
+            st["commands"].append({"id": nid + i, "cmd": cmd, "prog": cmd.split()[0], "ts": f"2030-01-01 10:0{i}:00",
+                                   "rc": 0, "phase": "enum", "file": "1-enum/evidence/box1_web.log",
+                                   "hosts": ["10.10.10.5"], "via": ""})
+        (sb.project / "state.json").write_text(json.dumps(st))
+        out = run("runs").stdout
+        lines = out.splitlines()
+        at = lambda text: next(i for i, l in enumerate(lines) if text in l)
+        capture, stopped, theirs = at("capture"), at("round 2"), at("PeTe round 1")
+        yours = next(i for i, l in enumerate(lines) if "round 1" in l and "PeTe" not in l)
+        self.assertLess(capture, stopped, out)                          # newest first
+        self.assertLess(stopped, theirs, out)
+        self.assertLess(theirs, yours, out)
+        self.assertIn(f"#{nid}-#{nid + 1}", lines[capture])
+        self.assertIn(f"#{a}-#{b}", lines[theirs])
+        self.assertIn("you", lines[yours])
+        self.assertIn(f"#{mine[0]}", lines[yours])
+        self.assertIn("stopped", lines[stopped])
+        self.assertIn("no command ran", lines[stopped])
+        self.assertIn("pentrail runbook --ids", out)
+        verbose = run("runs", "-v").stdout
+        self.assertIn("not reached", verbose)                           # a round of yours: its steps
+        self.assertIn("ran", verbose)
+        self.assertIn("netexec smb", verbose)                           # an assistant's round: its commands
+        self.assertIn("why: shares as svc with", verbose)                # and why it ran them
+        self.assertNotIn("Winter2024!", out + verbose, "no credential in what an assistant may read")
+        self.assertEqual(run("runs", env=pete).returncode, 0, "PeTe may read it")
 
     def test_round_blocks_actor_and_needs_go(self):
         sb = self.sb
@@ -1185,6 +1298,7 @@ class TestCommands(unittest.TestCase):
         self.assertEqual(sb.hook("pentrail shot -q --by pete --why 'x' -l h -- hydra -P x ssh://10.10.10.5")
                          ["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertEqual(sb.hook("pentrail trace --by pete"), {})
+        self.assertEqual(sb.hook("pentrail runs -v"), {}, "PeTe reads its rounds like the trace")
         for read in ("cat state.json", "cat loot/tokens.env", "grep -r eyJ loot", "ls .browser/profile-1/",
                      "python3 -c 'print(open(\"state.json\").read())'"):
             d = sb.hook(read)["hookSpecificOutput"]

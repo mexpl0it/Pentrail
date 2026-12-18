@@ -100,10 +100,12 @@ recon without a window; `--proxy 127.0.0.1:8080` sends it all through Burp.
 pentrail hosts [host] [--json]          # hosts, ports, versions, who found them
 pentrail seen 10.10.10.5 gobuster       # ran (or running) against that host? exit 0, else 1
 pentrail trace -H 10.10.10.5 [--by pete]   # what ran: when, phase, who, why, output file
+pentrail runs [-v]                      # rounds (yours and PeTe's) and captures, newest first
 pentrail show 12                        # the output of command #12
 pentrail runbook -H 10.10.10.5 -o rerun.sh   # all of it as a script that runs each step again
 pentrail next [host] [--steps]          # per port what ran against it; --steps: the standard steps
-pentrail vectors   pentrail notes   pentrail log
+pentrail vectors [--status open]        # leads grouped: open, working, dead, done
+pentrail notes   pentrail log
 ```
 
 `seen` counts the dirbusters as one tool and matches nmap scripts (`-sC` is `default`). A
@@ -123,7 +125,8 @@ checks each against the PeTe rules and runs them one at a time through `shot` �
 scope-checked, recorded path PeTe uses, but driven by you (`--go` to skip the prompt,
 `--skip 3,5` to leave steps out). Your own `step`s show up for every matching host in
 `next --steps`, in `round` and in PeTe's plan, so you can add a tool once and let the
-harness — or PeTe, within the rules — run it.
+harness — or PeTe, within the rules — run it. `pentrail runs` lists each round afterwards:
+its ids and what came of every step (ran, by hand, waits for you).
 
 ## Findings and the report
 
@@ -207,8 +210,8 @@ stop — `pentrail panic` stops it all at once: it signals the pentrail commands
 brings the VPN down to cut the route to the lab, and halts the project. While halted the
 scope guard refuses every target command (`shot`, `capture`) and the guardrail denies
 everything PeTe does — **both fail closed** — so nothing new touches a target until you run
-`pentrail panic --clear`. Read-only commands (`status`, `trace`, `graph`, `show`) still work,
-so you can see what happened. It is yours, not PeTe's: PeTe can neither set nor clear it. A
+`pentrail panic --clear`. Read-only commands (`status`, `trace`, `runs`, `graph`, `show`)
+still work, so you can see what happened; `status` opens with HALTED, who and why. It is yours, not PeTe's: PeTe can neither set nor clear it. A
 tool you started yourself in your own shell is not pentrail's to kill — check it has really
 stopped.
 
@@ -265,7 +268,8 @@ pentrail pete                           # status, and what to do next
 - A guardrail hook checks each command and fetch before it runs (scope, the PeTe rules in
   `scope.md`, protected files); `shot` enforces the rules too. Brute force, spraying,
   exploitation and DoS are `deny`; vuln scripts, credentials and sudo `ask`.
-- `pentrail trace --by pete` shows what it did and why; `pentrail runbook --by pete` repeats it.
+- `pentrail trace --by pete` shows what it did and why; `pentrail runs` shows its rounds next
+  to yours; `pentrail runbook --by pete` repeats it.
 
 Details: [ai/README.md](ai/README.md). Terms: [ai/TERMS.md](ai/TERMS.md).
 

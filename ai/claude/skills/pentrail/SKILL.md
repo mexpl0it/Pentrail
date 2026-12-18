@@ -35,6 +35,7 @@ pentrail shot -q --by pete --why "<hypothesis>" -l <label> -- <command>
 | `pentrail seen <host> <tool\|script\|text>` | exit 0 = ran (or running), 1 = not yet |
 | `pentrail next [host] --json` | per-port playbook + coverage, done or not, with command ids |
 | `pentrail trace [-H host] [-t tool] [--by pete\|you] [--json]` | what ran, when, by whom, why |
+| `pentrail runs [-v]` | rounds (yours, the tester's) and captures, newest first, with ids and outcome |
 | `pentrail show <id> [-n 0]` | a command's recorded output |
 | `pentrail hosts [host] --json` | hosts, ports, versions, web paths, names, leads (no secrets) |
 | `pentrail names --plain` | hostnames seen in scope |

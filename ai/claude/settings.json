@@ -26,6 +26,8 @@
       "Bash(pentrail suggest *)",
       "Bash(pentrail seen *)",
       "Bash(pentrail trace *)",
+      "Bash(pentrail runs)",
+      "Bash(pentrail runs *)",
       "Bash(pentrail show *)",
       "Bash(pentrail graph *)",
       "Bash(pentrail techniques *)",

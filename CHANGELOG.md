@@ -8,6 +8,14 @@ in `CONTRIBUTING.md`.
 ## Unreleased
 
 Changed
+- **`pentrail status` says when pentrail is halted**, first thing on its card: since when, by
+  whom, the reason and how to resume. Two new rows: `gates` (the exploitation gate, how many
+  other rules are on ask, and which are allow) and `now` (what runs right now, who runs it and
+  since when). `pentrail help status` explains the card.
+- **`pentrail vectors` is grouped by status**: Open, Working, Dead, Done, each with its count;
+  `--status <s>` keeps one group.
+- **PeTe starts each reason in a round with its number** (`--why "round 3: ..."`), so its
+  rounds show up in `pentrail runs`, which it may read like `trace`.
 - **The PeTe rules gained `mitm` and `cracking`, both `deny` by default.** `mitm`
   (responder, ntlmrelayx, mitm6, bettercap and other capture/relay/poison tools, split out
   of `exploitation`) only runs after you turn the rule on. `cracking` (hashcat, john,
@@ -104,6 +112,10 @@ Added
   caption; SVG always, PNG with the Terminus console font. `--mark`, `--ok` and `--dim` turn
   matching lines red, green or grey; long output keeps the start, the marked lines and the end;
   `shot --redraw <id> --mark …` draws a recorded one again (the text evidence is untouched).
+- **`pentrail runs`** — what ran together, newest first: your rounds (`pentrail round`), PeTe's
+  rounds and your captures, one line each with the host, the command ids and how it went
+  (3 ran, 4 by hand, stopped; or 2 commands, 1 failed). `-v` lists every step or command;
+  command lines are masked as in `trace`. Rerun one with `pentrail runbook --ids`.
 
 Fixed
 - **A recursive search of the project reached the credential store.** The guardrail already

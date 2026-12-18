@@ -3,3 +3,7 @@ __pycache__/
 
 # Claude Code settings of your own
 .claude/settings.local.json
+
+# Local AI development & test suite for improving PeTe and Pentrail
+# (prompts, evals, regression transcripts, scratch harnesses) - not shipped
+devsuite/

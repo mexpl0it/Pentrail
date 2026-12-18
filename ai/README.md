@@ -57,6 +57,9 @@ changes nothing, `pete update` replaces only what it installed (your edits are k
 4. **`pentrail shot` itself**: the scope check, and for anything that runs as PeTe (or any
    actor that is not you), the PeTe rules' `deny` list. That also covers a script PeTe
    might start.
+5. **`pentrail browser`**: a window for the tester to log in is `browser_login` (ask); the
+   browser reaches only the scope, and the tokens it keeps reach PeTe only as `{{jwt}}`
+   placeholders in a shot, never as text.
 
 ## Transparent and repeatable
 

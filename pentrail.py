@@ -351,7 +351,8 @@ def new_state():
     # commands: what found things, for 'Found by'       {id, cmd, prog, ts, dur, rc, phase, file, hosts, via}
     return {"schema": SCHEMA, "target": "", "phase": "enum", "hosts": [], "vectors": [],
             "creds": [], "names": [], "web": [], "commands": [], "checks": {}, "dns": {}, "notes": [],
-            "flags": [], "facts": {}, "focus": "", "ingested": {}}
+            "flags": [], "facts": {}, "focus": "", "ingested": {}, "repos": [], "halted": None,
+            "objectives": []}
 
 def host_entry(ip, name="", os_=""):
     return {"ip": ip, "name": name, "os": os_, "owned": False, "added": _now(),
@@ -1559,6 +1560,12 @@ def scope_gate(d, st, line, values=None, cwd=None, by=None):
     Used by the capture shell before each command and by 'shot' before it runs one.
     Blocks and overrides go to the logbook, so you have the trail if asked; 'by'
     is who runs it (see actor())."""
+    if st.get("halted"):                  # the kill switch: nothing touches a target while halted
+        h = st["halted"]
+        log_event("panic", f"blocked while halted: {line.strip()}", d, by)
+        return False, [f"BLOCKED: pentrail is halted (panic by {h.get('by', 'you')} at {h.get('at', '')[:16]}"
+                       + (f": {h['reason']}" if h.get("reason") else "") + ").",
+                       "  clear it to run again: pentrail panic --clear"]
     scope = Scope(d, st)
     mode = guard_mode()
     if not scope.defined or mode == "off":
@@ -2282,6 +2289,105 @@ def _list_vectors(st, want=None):
     label = f"'{want}' " if want else ""
     print(f"\n{B}{len(paths)} {label}attack vectors{N}, {openc} still worth trying. "
           f"{DIM}Confirmed one? pentrail finding <id>{N}")
+
+# ----------------------------------------------------------------------------- objectives (OPPLAN)
+# What the engagement set out to achieve, borrowed from an OPPLAN: a goal, the host it is on,
+# whether it is being worked, blocked (with the blocker) or met (with the evidence that proves
+# it). It gives a round a purpose beyond "steps", and the report an "aims and outcomes" section.
+OBJ_STATUS = ("open", "active", "blocked", "met", "dropped")
+OBJ_COL = {"open": Y, "active": C, "blocked": R, "met": G, "dropped": DIM}
+OBJ_ORDER = {"active": 0, "open": 1, "blocked": 2, "met": 3, "dropped": 4}
+
+def _obj_id(s):
+    """Accept 3, O3 or o3 as an objective id; None if it is not one."""
+    m = re.match(r"[Oo]?(\d+)$", str(s or ""))
+    return int(m.group(1)) if m else None
+
+def add_objective(d, st, text, host="", by=None):
+    oid = max((o["id"] for o in st.get("objectives", [])), default=0) + 1
+    st.setdefault("objectives", []).append({"id": oid, "text": text, "status": "open",
+        "host": host, "blocker": "", "evidence": "", "added": _now(), "by": by})
+    log_event("objective", f"O{oid} {text}" + (f" on {host}" if host else ""), d, by)
+    return oid
+
+USAGE_OBJ = ('Usage: pentrail objective add "<goal>" [-t <host>]   |   pentrail objective '
+             "<active|blocked|met|open|dropped> <id> [evidence|reason]   |   objective rm <id>")
+
+@with_lock
+def cmd_objective(args):
+    """The engagement's objectives (what you set out to achieve): no args lists them, 'add',
+    a status verb (active/blocked/met/open/dropped, with evidence or a reason), or 'rm'. PeTe
+    may propose and advance them; dropping and removing are yours."""
+    d = require_engagement()
+    st = load_state(d)
+    st.setdefault("objectives", [])
+    verb = (args.action or "").lower()
+    rest = list(args.rest or [])
+    if not verb or (verb not in ("add", "rm", "del", "remove", *OBJ_STATUS) and _obj_id(verb) is None):
+        return _list_objectives(st)
+    if _obj_id(verb) is not None and rest and rest[0].lower() in OBJ_STATUS:   # 'objective 3 met F02'
+        verb, rest = rest[0].lower(), [verb] + rest[1:]
+    by = actor(getattr(args, "by", None))
+    if by and verb in ("rm", "del", "remove", "dropped"):
+        log_event("scope", f"blocked: objective {verb} {' '.join(rest)}  [the tester's call, as {by}]".rstrip(), d, by)
+        err(f"BLOCKED: dropping or removing an objective is the tester's call, and this runs as {by}. "
+            "Propose it to the tester instead.")
+        sys.exit(3)
+    if verb == "add":
+        text = " ".join(rest).strip()
+        if not text:
+            die(USAGE_OBJ)
+        oid = add_objective(d, st, text, host=(getattr(args, "host", None) or st.get("target", "")),
+                            by=actor(getattr(args, "by", None)))
+        save_state(d, st)
+        ok(f"Objective O{oid} added")
+        return
+    oid = _obj_id(rest[0]) if rest else None
+    if oid is None:
+        die(USAGE_OBJ)
+    o = next((o for o in st["objectives"] if o["id"] == oid), None)
+    if not o:
+        die(f"No objective O{oid}")
+    extra = " ".join(rest[1:]).strip()
+    if verb in ("rm", "del", "remove"):
+        st["objectives"] = [x for x in st["objectives"] if x["id"] != oid]
+        log_event("objective", f"O{oid} removed ({o['text']})")
+        ok(f"Removed objective O{oid}")
+    else:
+        o["status"] = verb
+        if verb == "blocked":
+            o["blocker"] = extra
+        elif verb == "met":
+            o["evidence"], o["blocker"] = extra, ""
+        log_event("objective", f"O{oid} -> {verb}" + (f": {extra}" if extra else "") + f"  ({o['text']})",
+                  d, actor(getattr(args, "by", None)))
+        ok(f"O{oid} set to {verb}" + (f" ({extra})" if extra else ""))
+    save_state(d, st)
+
+def _list_objectives(st):
+    objs = st.get("objectives", [])
+    if not objs:
+        info('No objectives yet. Set what this engagement should achieve: '
+             'pentrail objective add "read the backups dump" -t 10.10.10.5')
+        return
+    for o in sorted(objs, key=lambda o: (OBJ_ORDER.get(o["status"], 1), o["id"])):
+        col = OBJ_COL.get(o["status"], "")
+        host = f" {DIM}[{o['host']}]{N}" if o.get("host") else ""
+        tail = (f" {R}- {o['blocker']}{N}" if o["status"] == "blocked" and o.get("blocker")
+                else f" {G}-> {o['evidence']}{N}" if o["status"] == "met" and o.get("evidence") else "")
+        print(f"  {col}O{str(o['id']):<3} {o['status']:<8}{N} {o['text']}{host}{tail}")
+    openc = sum(1 for o in objs if o["status"] in ("open", "active", "blocked"))
+    print(f"\n{B}{len(objs)} objective(s){N}, {openc} still open. "
+          f"{DIM}Met one? pentrail objective met O<id> <F01|#12>{N}")
+
+def render_objectives(st):
+    """The objectives as a Markdown table for the report (aims and outcomes)."""
+    out = ["| ID | Objective | Status | Evidence / blocker | Host |", "|---|---|---|---|---|"]
+    for o in sorted(st.get("objectives", []), key=lambda o: (OBJ_ORDER.get(o["status"], 1), o["id"])):
+        note = o.get("evidence") if o["status"] == "met" else o.get("blocker") if o["status"] == "blocked" else ""
+        out.append(f"| O{o['id']} | {_cell(o['text'])} | {o['status']} | {_cell(note)} | {_cell(o.get('host'))} |")
+    return "\n".join(out)
+
 def cred_kind(secret):
     """Classify a secret so hashes and passwords can be separated later."""
     s = (secret or "").strip()
@@ -3037,6 +3143,8 @@ def add_command(st, seg, phase, file_rel, hosts, cmd=None):
         st["commands"][-1]["lines"] = seg["lines"]
     if seg.get("why"):
         st["commands"][-1]["why"] = seg["why"]
+    if seg.get("techniques"):                   # ATT&CK ids the tester (or PeTe) tagged the step with
+        st["commands"][-1]["techniques"] = list(seg["techniques"])
     if seg.get("marked") is False:              # guessed from a prompt line: output could fake it
         st["commands"][-1]["unverified"] = True
     return cid
@@ -3193,8 +3301,8 @@ FOUND = ("ports", "web", "names", "vectors", "creds", "facts")
 
 def auto_shot(d, st, seg, out, phase, cid):
     """Keep a command that found something as evidence: its command line and output as
-    text, and as a PNG when termshot is installed (rendered in the background, so the
-    capture's prompt comes back at once). Linked from the command record ('shot')."""
+    text and as a terminal screenshot (write_termshot). Linked from the command record
+    ('shot')."""
     ts = datetime.fromtimestamp(seg["ts"]) if seg.get("ts") else datetime.now()
     label = re.sub(r"[^A-Za-z0-9._-]", "-", prog_of(seg["cmd"]) or "cmd")[:16]
     ev = evidence_dir(d, phase)
@@ -3203,15 +3311,16 @@ def auto_shot(d, st, seg, out, phase, cid):
     while txt.exists():                       # two finds in the same second
         txt, k = ev / f"{base}-{k}.txt", k + 1
     txt.write_text(f"$ {redact_text(seg['cmd'])[0]}\n{out.strip(chr(10))}\n")
-    shot, renderer = txt, CFG.get("termshot_cmd", "termshot")
-    if shutil.which(renderer):
-        try:
-            subprocess.Popen([renderer, "-f", str(txt.with_suffix(".png")), "--", "cat", str(txt)],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
-            shot = txt.with_suffix(".png")
-        except OSError:
-            pass
+    via = actor(seg.get("via"))
+    # drawn by a detached child, so the capture's prompt comes back at once and the lock is free
+    shot = txt.with_suffix(".png" if term_font_file() or shutil.which(CFG.get("termshot_cmd", "termshot")) else ".svg")
+    try:
+        subprocess.Popen(shlex.split(_hook_bin()) + ["_termshot", str(txt), f"{d.name} · {label} · {ts:%Y-%m-%d %H:%M}",
+                                                     f"by {via}" if via else "", "found something: kept by auto_shot"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        shot = txt
     c = cmd_by_id(st, cid) if cid else None
     if c is not None:
         c["shot"] = rel(d, shot)
@@ -3365,7 +3474,7 @@ def auto_ingest_scans(d, st, quiet=True):
     total = new_counts()
     for sd in scan_dirs(d):
         for f in sorted(sd.iterdir()):
-            if not f.is_file() or f.suffix in (".png", ".jpg"):
+            if not f.is_file() or f.suffix in (".png", ".jpg", ".svg"):
                 continue
             key = rel(d, f)
             if st["ingested"].get(key) == f.stat().st_mtime:
@@ -3767,52 +3876,56 @@ def cmd_capture(args):
               f"{os.path.dirname(shots[0])}/")
     report_counts(n, f"{PHASE_DIRS['enum']}/enum.md")
 
-def _shot_save(d, label, display, source, phase, cmd=None, by="", quiet=False, why=""):
-    """Render text to a PNG via termshot, save text + png as evidence, log, redact,
-    and parse for leads. Shared by 'shot <cmd>' and 'shot --last'. 'by' is who ran
-    it, 'why' the reason it gave; quiet prints only 'Saved:' and the summary."""
+def _shot_save(d, label, display, source, phase, cmd=None, by="", quiet=False, why="", marks=(), techniques=()):
+    """Save the output as text and as a terminal screenshot (SVG and PNG, see
+    write_termshot), log it, redact, and parse for leads. Shared by 'shot <cmd>' and
+    'shot --last'. 'by' is who ran it, 'why' the reason it gave (the caption), marks the
+    lines to highlight; quiet prints only 'Saved:' and the summary."""
     ts = datetime.now()
     label = re.sub(r"[^A-Za-z0-9._-]", "-", label or "shot")[:24]
     base = f"{d.name}_{ts:%Y-%m-%d_%H%M%S}_{label}"
     ev = evidence_dir(d, phase)
-    png, txt = ev / f"{base}.png", ev / f"{base}.txt"
+    txt = ev / f"{base}.txt"
     display, nred = redact_text(strip_markers(display))
     if nred and not quiet:
         warn(f"Redacted {nred} of your own secret(s) from the shot.")
     txt.write_text(display)
-    renderer = CFG.get("termshot_cmd", "termshot")
-    made = False
-    say = (lambda m: None) if quiet else warn
-    if shutil.which(renderer):
-        try:
-            subprocess.run([renderer, "-f", str(png), "--", "cat", str(txt)],
-                           capture_output=True, text=True, timeout=60)
-            made = png.exists()
-        except (OSError, subprocess.TimeoutExpired) as e:
-            say(f"{renderer} failed: {e}")
-        if not made:
-            say(f"{renderer} produced no image; kept the text evidence.")
-    else:
-        say(f"'{renderer}' not installed: saved text evidence only. For PNG screenshots "
-            "install termshot (github.com/homeport/termshot), or point "
-            "'pentrail config termshot_cmd <cmd>' at another renderer.")
-    log_event("shot", f"{source} -> {rel(d, png if made else txt)}" + (f"  why: {why}" if why else ""), d, by)
-    ok(f"Saved: {rel(d, png if made else txt)}")
+    pic = write_termshot(txt, f"{d.name} · {label} · {ts:%Y-%m-%d %H:%M}", f"by {by}" if by else "",
+                         f"why: {why}" if why else "", marks)
+    if pic is None or pic.suffix != ".png":          # no console font: termshot, when it is there
+        renderer = CFG.get("termshot_cmd", "termshot")
+        if shutil.which(renderer):
+            try:
+                subprocess.run([renderer, "-f", str(txt.with_suffix(".png")), "--", "cat", str(txt)],
+                               capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if txt.with_suffix(".png").exists():
+                pic = txt.with_suffix(".png")
+        elif not quiet:
+            info("No PNG: that needs a console font (sudo apt install console-setup-linux) or termshot. "
+                 "The SVG and the text are saved.")
+    kept = pic or txt
+    log_event("shot", f"{source} -> {rel(d, kept)}" + (f"  why: {why}" if why else ""), d, by)
+    ok(f"Saved: {rel(d, kept)}" + ("" if kept == txt else f"  {DIM}(and .txt"
+                                    + (", .svg" if kept.suffix == ".png" and kept.with_suffix(".svg").exists() else "")
+                                    + f"){N}"))
     with locked(d):
         st = load_state(d)
         if cmd:
             seg = {"typed": cmd, "cmd": cmd, "ts": ts.timestamp(), "values": {}, "rc": None,
-                   "end": None, "out": display, "marked": True, "via": by, "why": why}
+                   "end": None, "out": display, "marked": True, "via": by, "why": why,
+                   "techniques": list(techniques)}
             scope, n = Scope(d, st), new_counts()
             ctx = _cmd_context(cmd, scope)
             apply_findings(d, st, analyze(clean_terminal(display), ctx), ctx, scope, seg, phase,
-                           rel(d, png if made else txt), n)
+                           rel(d, kept), n)
             save_state(d, st)
         else:
-            n = ingest_recording(d, st, display, phase, rel(d, png if made else txt), quiet=True, via=by, why=why)
+            n = ingest_recording(d, st, display, phase, rel(d, kept), quiet=True, via=by, why=why)
     report_counts(n)
 
-def _shot_last(d, args, quiet=False, by="", why=""):
+def _shot_last(d, args, quiet=False, by="", why="", marks=(), techniques=()):
     """Screenshot recent output of the active capture (the task you just ran)."""
     m = _read_marker()
     if not (m and process_alive(m.get("pid"))):
@@ -3836,7 +3949,39 @@ def _shot_last(d, args, quiet=False, by="", why=""):
         fresh["shot_offset"] = len(data)    # next --last starts here
         _write_marker(fresh)
     _shot_save(d, args.label or m.get("label", "snap"), chunk,
-               f"capture {m.get('label', '')} tail", m.get("phase", "enum"), by=by, quiet=quiet, why=why)
+               f"capture {m.get('label', '')} tail", m.get("phase", "enum"), by=by, quiet=quiet, why=why,
+               marks=marks, techniques=techniques)
+
+def _shot_redraw(d, ref, marks, quiet=False, by=""):
+    """Draw the screenshot of a recorded command again, with the lines that matter marked
+    now that its output is known. Its text evidence is not touched."""
+    try:
+        cid = int(str(ref).lstrip("#"))
+    except ValueError:
+        die("Usage: pentrail shot --redraw <command id> --mark <pattern> [--ok ...] [--dim ...]")
+    with locked(d):
+        st = load_state(d)
+        c = cmd_by_id(st, cid) or die(f"No command #{cid} (see 'pentrail trace')")
+        txt = next((d / x for x in (c.get("shot"), c.get("file"))
+                    if x and "/evidence/" in "/" + x and Path(x).suffix in (".png", ".svg", ".txt")
+                    and (d / x).with_suffix(".txt").is_file()), None)
+        if txt is None:
+            die(f"#{cid} has no screenshot to draw again: 'shot' and auto-shots keep one. A command from a "
+                "capture recording: 'pentrail shot --last' while the capture runs.")
+        txt = txt.with_suffix(".txt")
+        m = re.search(r"_(\d{4}-\d\d-\d\d)_(\d\d)(\d\d)\d\d_(.+)$", txt.stem)
+        title = f"{d.name} · {m.group(4)} · {m.group(1)} {m.group(2)}:{m.group(3)}" if m else d.name
+        who = _who(c)
+        pic = write_termshot(txt, title, "" if who == "you" else f"by {who}",
+                             f"why: {c['why']}" if c.get("why") else "", marks)
+        if pic and c.get("file") == rel(d, txt):
+            c["file"] = rel(d, pic)
+            save_state(d, st)
+    if not pic:
+        sys.exit(1)
+    log_event("shot", f"redrew #{cid}: {rel(d, pic)}"
+              + (f"  marks: {', '.join(f'{k} {rx.pattern}' for k, rx in marks)}" if marks else ""), d, by)
+    ok(f"Redrawn: {rel(d, pic)}")
 
 def cmd_shot(args):
     """Terminal screenshot as evidence: run a command and shoot its output, or
@@ -3846,8 +3991,20 @@ def cmd_shot(args):
     d = require_engagement()
     quiet, by = getattr(args, "quiet", False), actor(getattr(args, "by", None))
     why = clean_why(getattr(args, "why", ""))
+    techs, bad = norm_techniques(getattr(args, "technique", None))
+    for b in bad:
+        warn(f"Ignoring technique {b!r}: not an ATT&CK id (e.g. T1046 or T1021.002).")
+    marks = []
+    for kind in ("mark", "ok", "dim"):                    # red, green, grey in the screenshot
+        for pattern in getattr(args, kind, None) or ():
+            try:
+                marks.append((kind, re.compile(pattern, re.I)))
+            except re.error as e:
+                die(f"--{kind} {pattern!r} is not a valid pattern: {e}")
+    if getattr(args, "redraw", None):
+        return _shot_redraw(d, args.redraw, marks, quiet, by)
     if getattr(args, "last", None) is not None:
-        return _shot_last(d, args, quiet, by, why)
+        return _shot_last(d, args, quiet, by, why, marks, techs)
     cmd = list(args.command or [])
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -3865,17 +4022,32 @@ def cmd_shot(args):
             warn(m)
     if not allowed:
         sys.exit(3)
-    rule = rule_of(line) if by else None
-    if rule and (pete_rules(d) or RULE_DEFAULTS).get(rule) == "deny":
+    rule, val = pete_rule_for(line, pete_rules(d)) if by else (None, None)
+    if by and touches_secret_store(d, cmd, os.getcwd()):
+        log_event("scope", f"blocked: {line}  [reads the credential store, as {by}]", d, by)
+        err(f"BLOCKED: this reads state.json, loot/ or the browser profile, where credentials and tokens are "
+            f"kept, and it runs as {by}. Use {{{{jwt}}}} or {{{{cookie}}}} to use a token without seeing it.")
+        sys.exit(3)
+    if by and os.path.basename(cmd[0]) == "pentrail" and _GUARD_CMDS.match(" ".join(cmd[1:])):
+        log_event("scope", f"blocked: {line}  [changes PeTe's guardrails, as {by}]", d, by)
+        err(f"BLOCKED: this changes the scope, the guard, the PeTe rules or PeTe itself, and it runs as {by}. "
+            "That is the tester's to run.")
+        sys.exit(3)
+    if val == "deny":
         # the guardrail hook stops this before PeTe runs it; this stops it when a script or a
         # runbook started by an assistant gets here another way
         log_event("scope", f"blocked: {line}  [PeTe rule {rule}: deny]", d, by)
         err(f"BLOCKED: {rule} is 'deny' in the PeTe rules (0-scope/scope.md), and this runs as {by}, "
             "not as you. Not run.")
         sys.exit(3)
+    filled = {}
+    if TOKEN_PLACEHOLDER.search(line):                    # a token, filled in only for the run itself
+        hosts = [t["host"] for t in hosts_in_command(line) if not t["excluded"] and not t["header"]]
+        cmd, filled = fill_tokens(d, st, cmd, next(iter(hosts), st.get("target", "")))
     if not quiet:
-        info(f"Running: {' '.join(cmd)}")
+        info(f"Running: {line}")
     env = dict(os.environ, FORCE_COLOR="1", CLICOLOR_FORCE="1")
+    _exit_on_sigterm()                   # panic: subprocess.run then kills the tool instead of orphaning it
     _running_mark(d, {"cmd": redact_text(line)[0], "via": by, "since": _now(),
                       "source": "shot", "label": args.label or cmd[0]})
     try:                                 # 'seen' and 'trace' show it as running meanwhile
@@ -3886,11 +4058,13 @@ def cmd_shot(args):
         except OSError as e:
             die(f"Could not run {cmd[0]}: {e}")
         raw = (proc.stdout or "") + (proc.stderr or "")
+        for secret, placeholder in filled.items():      # echoed back (curl -v, an API): the placeholder again
+            raw = raw.replace(secret, placeholder)
         if raw and not quiet:
             print(raw if raw.endswith("\n") else raw + "\n", end="")
         # the record keeps the line quoted as a shell would need it, so a runbook can run it again
         _shot_save(d, args.label or cmd[0], f"$ {line}\n{raw}", line,
-                   st.get("phase", "enum"), cmd=line, by=by, quiet=quiet, why=why)
+                   st.get("phase", "enum"), cmd=line, by=by, quiet=quiet, why=why, marks=marks, techniques=techs)
     finally:
         _running_mark(d, None)
     rc = proc.returncode
@@ -3939,18 +4113,24 @@ RULES_BLOCK = """<!-- pentrail:rules -->
 ### PeTe rules (AI assistant)
 <!-- What an AI assistant (PeTe) may run here on its own. allow = after one "go" from
      you per round, ask = its own yes every time, deny = never. Change the word after
-     the colon to change a rule. -->
+     the colon to change a rule, or run 'pentrail gate <rule> <off|ask|allow>'. PeTe stops
+     at the finding by default; opening exploitation or credentialed_enum lets it go further,
+     always in scope, through 'pentrail shot', asking per command and recorded. brute_force,
+     password_spraying, dos, mitm and cracking stay deny (gate refuses to raise them). -->
 - passive_recon: allow - public sources only: DNS records, certificate logs, archives
 - port_scan: allow - nmap, rustscan, masscan against in-scope hosts
 - max_scan_rate: 1000 - packets per second at most (nmap --max-rate, masscan --rate)
 - service_enum: allow - versions, banners, safe NSE scripts, anonymous and null-session checks
 - web_content_discovery: allow - ffuf, feroxbuster, gobuster, vhost fuzzing, crawling
 - vuln_scripts: ask - nmap --script vuln, nikto, nuclei: probes for known flaws
-- credentialed_enum: ask - enumeration with credentials you hand to PeTe
+- credentialed_enum: ask - enumeration with credentials you hand to PeTe, or {{jwt}} tokens
+- browser_login: ask - a browser window for you to log in; pentrail keeps its tokens
 - root_commands: ask - anything that needs sudo (UDP and SYN scans)
 - brute_force: deny - guessing passwords or default logins against a service
 - password_spraying: deny - trying one password on many accounts
 - exploitation: deny - PeTe stops at the finding; exploiting it is yours to decide
+- mitm: deny - responder, ntlmrelayx, mitm6, bettercap: capturing or relaying traffic
+- cracking: deny - hashcat, john, aircrack-ng: PeTe surfaces the hash and asks, it never cracks in place
 - dos: deny - anything that may slow down or crash a service
 - fast_mode: off - on: a one-line plan is enough when every step is allow
 <!-- pentrail:end rules -->
@@ -4581,9 +4761,13 @@ def create_finding(d, st, title, vec=None, sev=None):
     if c:
         steps.append(f"1. Run:\n\n   ```\n   {c['cmd']}\n   ```\n\n   <!-- recorded {c['ts']} in {c.get('file')} -->")
         if c.get("file"):
-            evidence.append(f"- `{c['file']}` (recording, {c['ts'][:16]})")
+            kind = "screenshot" if c["file"].endswith((".png", ".svg")) else "recording"
+            evidence.append(f"- `{c['file']}` ({kind}, {c['ts'][:16]})")
         if c.get("shot"):
             evidence.append(f"- `{c['shot']}` (screenshot of the command and its output)")
+        pic = next((x for x in (c.get("shot"), c.get("file")) if x and x.endswith((".png", ".svg"))), None)
+        if pic:                                         # the finding file is two folders down
+            evidence.append(f"\n![Screenshot: {re.sub(r'[][|`]', '', c['cmd'][:80])}](../../{pic})")
     if vec and vec.get("excerpt"):
         steps.append("2. Output:\n\n```text\n" + vec["excerpt"].strip("\n") + "\n```")
     if not steps:
@@ -4613,10 +4797,26 @@ def cmd_finding(args):
             info("No findings yet. Turn a confirmed lead into one: pentrail finding <vector-id>, "
                  "or pentrail finding \"<title>\".")
             return
+        want = (getattr(args, "status", None) or "").lower()
+        if want:
+            fs = [x for x in fs if (x["status"] or "open").lower() == want]
+        sort = getattr(args, "sort", None) or "severity"
+        if sort == "asset":
+            fs.sort(key=lambda x: (x["asset"].lower(), SEVERITIES.index(x["sev"]), x["id"]))
+        elif sort == "id":
+            fs.sort(key=lambda x: x["id"])
+        elif sort == "status":
+            fs.sort(key=lambda x: ((x["status"] or "open").lower(), SEVERITIES.index(x["sev"]), x["id"]))
+        # "severity" (default): list_findings already returns severity-then-id order
+        if not fs:
+            info(f"No findings with status '{want}'. "
+                 "Statuses in use: " + ", ".join(sorted({(x['status'] or 'open').lower() for x in list_findings(d)})))
+            return
         for x in fs:
             col = {"Critical": R, "High": R, "Medium": Y, "Low": C}.get(x["sev"], DIM)
             print(f"  {x['id']:<4} {col}{x['sev']:<9}{N} {x['title']}  {DIM}{x['asset']}  {rel(d, x['path'])}{N}")
-        print(f"\n{B}{len(fs)} finding(s){N}. Print one ready to paste: pentrail finding F01")
+        label = f" ({want})" if want else ""
+        print(f"\n{B}{len(fs)} finding(s){N}{label}, by {sort}. Print one ready to paste: pentrail finding F01")
         return
     key = words[0]
     if re.fullmatch(r"[Ff]\d+", key) and len(words) == 1:
@@ -4681,6 +4881,113 @@ def _phase_story(d, p):
 def _secrets(st):
     return sorted({c.get("secret") for c in _norm_creds(st) if c.get("secret")}, key=len, reverse=True)
 
+# MITRE ATT&CK: tag a shot with a technique id (T1046, T1021.002) so the report and the
+# graph show which techniques the engagement exercised. A small map gives common ids a
+# tactic and a name; an unknown id is still recorded and shown by its id alone (no network,
+# no bundled database to go stale).
+ATTACK = {
+    "T1595": ("Reconnaissance", "Active Scanning"),
+    "T1590": ("Reconnaissance", "Gather Victim Network Information"),
+    "T1592": ("Reconnaissance", "Gather Victim Host Information"),
+    "T1589": ("Reconnaissance", "Gather Victim Identity Information"),
+    "T1046": ("Discovery", "Network Service Discovery"),
+    "T1135": ("Discovery", "Network Share Discovery"),
+    "T1083": ("Discovery", "File and Directory Discovery"),
+    "T1087": ("Discovery", "Account Discovery"),
+    "T1018": ("Discovery", "Remote System Discovery"),
+    "T1016": ("Discovery", "System Network Configuration Discovery"),
+    "T1049": ("Discovery", "System Network Connections Discovery"),
+    "T1057": ("Discovery", "Process Discovery"),
+    "T1518": ("Discovery", "Software Discovery"),
+    "T1082": ("Discovery", "System Information Discovery"),
+    "T1069": ("Discovery", "Permission Groups Discovery"),
+    "T1201": ("Discovery", "Password Policy Discovery"),
+    "T1613": ("Discovery", "Container and Resource Discovery"),
+    "T1526": ("Discovery", "Cloud Service Discovery"),
+    "T1210": ("Discovery", "Exploitation of Remote Services"),
+    "T1190": ("Initial Access", "Exploit Public-Facing Application"),
+    "T1133": ("Initial Access", "External Remote Services"),
+    "T1078": ("Initial Access", "Valid Accounts"),
+    "T1021": ("Lateral Movement", "Remote Services"),
+    "T1110": ("Credential Access", "Brute Force"),
+    "T1557": ("Credential Access", "Adversary-in-the-Middle"),
+    "T1040": ("Credential Access", "Network Sniffing"),
+    "T1003": ("Credential Access", "OS Credential Dumping"),
+    "T1552": ("Credential Access", "Unsecured Credentials"),
+    "T1555": ("Credential Access", "Credentials from Password Stores"),
+    "T1212": ("Credential Access", "Exploitation for Credential Access"),
+    "T1068": ("Privilege Escalation", "Exploitation for Privilege Escalation"),
+    "T1548": ("Privilege Escalation", "Abuse Elevation Control Mechanism"),
+    "T1071": ("Command and Control", "Application Layer Protocol"),
+    "T1213": ("Collection", "Data from Information Repositories"),
+    "T1530": ("Collection", "Data from Cloud Storage"),
+    "T1119": ("Collection", "Automated Collection"),
+}
+_ATTACK_TACTICS = ("Reconnaissance", "Resource Development", "Initial Access", "Execution",
+    "Persistence", "Privilege Escalation", "Defense Evasion", "Credential Access",
+    "Discovery", "Lateral Movement", "Collection", "Command and Control", "Exfiltration",
+    "Impact", "Other")
+_TECH_RE = re.compile(r"^T\d{4}(?:\.\d{3})?$")
+
+def norm_techniques(vals):
+    """Validate and normalise ATT&CK ids. Returns (kept, bad): 'T1046', '1046' and
+    't1021.002' all become the T#### / T####.### form, and comma- or space-separated
+    lists are split."""
+    kept, bad = [], []
+    for v in vals or []:
+        for part in re.split(r"[,\s]+", str(v).strip()):
+            if not part:
+                continue
+            t = part.upper()
+            if not t.startswith("T"):
+                t = "T" + t
+            if _TECH_RE.match(t):
+                if t not in kept:
+                    kept.append(t)
+            elif part not in bad:
+                bad.append(part)
+    return kept, bad
+
+def _attack_info(tid):
+    return ATTACK.get(tid) or ATTACK.get(tid.split(".")[0])
+
+def attack_label(tid):
+    """'T1046 Network Service Discovery' when the id is known, else the id alone."""
+    info = _attack_info(tid)
+    return f"{tid} {info[1]}" if info else tid
+
+def attack_tactic(tid):
+    info = _attack_info(tid)
+    return info[0] if info else "Other"
+
+def technique_coverage(st):
+    """Techniques exercised, grouped by ATT&CK tactic and sorted by the tactic order:
+    [(tactic, [(tid, [command id, ...]), ...]), ...]."""
+    by_tech = {}
+    for c in st.get("commands", []):
+        for t in c.get("techniques") or []:
+            by_tech.setdefault(t, []).append(c["id"])
+    if not by_tech:
+        return []
+    order = {ta: i for i, ta in enumerate(_ATTACK_TACTICS)}
+    groups = []
+    for t in sorted(by_tech, key=lambda x: (order.get(attack_tactic(x), 99), x)):
+        ta = attack_tactic(t)
+        if not groups or groups[-1][0] != ta:
+            groups.append((ta, []))
+        groups[-1][1].append((t, by_tech[t]))
+    return groups
+
+def render_techniques(groups):
+    """The ATT&CK coverage as a Markdown table for the report."""
+    out = ["| Tactic | Technique | Commands |", "|---|---|---|"]
+    for ta, techs in groups:
+        for tid, ids in techs:
+            info = _attack_info(tid)
+            name = info[1] if info else "_(id only)_"
+            out.append(f"| {ta} | `{tid}` {name} | {', '.join('#' + str(i) for i in ids)} |")
+    return "\n".join(out)
+
 def build_report(d, st, mask=False):
     """Fill the report's auto blocks from everything pentrail and you recorded."""
     ensure_docs(d)
@@ -4718,7 +5025,8 @@ def build_report(d, st, mask=False):
     else:
         sc.append("_No scope recorded (0-scope/scope.md)._")
     counts = {s: sum(1 for x in fs if x["sev"] == s) for s in SEVERITIES}
-    summ = ([f"![Findings by severity]({figs['severity']})", ""] if figs.get("severity") else []) \
+    summ = (["**Objectives**", "", render_objectives(st), ""] if st.get("objectives") else []) \
+        + ([f"![Findings by severity]({figs['severity']})", ""] if figs.get("severity") else []) \
         + ["| Severity | Count |", "|---|---|"] + [f"| {s} | {counts[s]} |" for s in SEVERITIES]
     if fs:
         summ += ["", "| ID | Title | Severity | Asset | Status |", "|---|---|---|---|---|"]
@@ -4726,7 +5034,9 @@ def build_report(d, st, mask=False):
                  for x in fs]
     else:
         summ += ["", "_No findings yet: 'pentrail finding <vector-id>' turns a confirmed lead into one._"]
-    findings = "\n\n".join(_demote(clean_md(x["text"]), 2).strip() for x in fs) or "_none_"
+    # a finding's pictures point two folders up (5-report/findings/); the report is one down
+    findings = "\n\n".join(re.sub(r"\]\(\.\./\.\./", "](../", _demote(clean_md(x["text"]), 2).strip())
+                           for x in fs) or "_none_"
     story = []
     for p in ("enum", "foothold", "privesc", "lateral"):
         body = _phase_story(d, p)
@@ -4757,6 +5067,9 @@ def build_report(d, st, mask=False):
                                          f"{'[hidden]' if mask else x['value']}" for x in st["flags"]]
     if st["commands"]:
         app += ["", "### Commands", "", render_commands(st)]
+    cov = technique_coverage(st)
+    if cov:
+        app += ["", "### ATT&CK techniques", "", render_techniques(cov)]
     ev = evidence_files(d)
     if ev:
         app += ["", "### Evidence files", ""] + [f"- `{rel(d, p)}`" for p in ev]
@@ -4787,7 +5100,7 @@ def cmd_report(args):
     print(f"    {len(st['hosts'])} hosts, {len(fs)} findings, {len(st['vectors'])} leads, "
           f"{len(st['commands'])} recorded commands. Your own text in it is kept.")
     if args.html or args.pdf:
-        html = export_html(d, f, st)
+        html = export_html(d, f, st, mask=args.mask)
         ok(f"HTML: {rel(d, html)}")
         if args.pdf:
             pdf = export_pdf(d, html)
@@ -4811,7 +5124,6 @@ FIG_INK, FIG_MUTED, FIG_LINE, FIG_SOFT, FIG_ACCENT = "#1d2330", "#5b6475", "#d9d
 SEV_COLOUR = {"Critical": "#7b1fa2", "High": "#c62828", "Medium": "#ef6c00", "Low": "#2e7d32", "Info": "#546e7a"}
 STAGES = ("Reconnaissance", "Initial access", "Privilege escalation", "Lateral movement")
 _FIG_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-_ESC_SEQ = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 def _fx(s):
     """Text for an SVG: terminal codes and control characters out, markup escaped."""
@@ -5214,16 +5526,988 @@ def write_figures(d, st, fs, secrets=()):
     figs.update({n[:-4]: f"{FIG_DIR}/{n}" for n in drawn if not n.startswith("web-")})
     return figs
 
-_FIG_IMG = re.compile(r'<p><img alt="([^"]*)" src="(figures/[A-Za-z0-9._-]+\.svg)"></p>')
+_FIG_IMG = re.compile(r'<p><img alt="([^"]*)" src="(figures/[A-Za-z0-9._-]+\.svg'
+                      r'|\.\./[0-9]-[a-z]+/evidence/[A-Za-z0-9._-]+\.(?:svg|png))"></p>')
 
-def inline_figures(html, base):
-    """report.html carries pentrail's figures inline, so the one file is the whole report."""
+def inline_figures(html, base, secrets=()):
+    """report.html carries pentrail's figures and the screenshots in the findings inline,
+    so the one file is the whole report. Only files in the project's figures and
+    evidence folders are taken in. With secrets (a masked report), a screenshot is drawn
+    again from its text with them hidden; one without text (a browser page) is left out."""
     def sub(m):
-        f = base / m.group(2)
-        if not FIG_NAMES.match(f.name) or not f.is_file():
+        f = (base / m.group(2)).resolve()
+        project = base.resolve().parent
+        if not f.is_file() or project not in f.parents or \
+                (f.parent.name == FIG_DIR and not FIG_NAMES.match(f.name)):
             return m.group(0)
-        return f'<figure class="fig">{f.read_text()}<figcaption>{m.group(1)}</figcaption></figure>'
+        if secrets and f.parent.name != FIG_DIR:
+            txt = f.with_suffix(".txt")
+            if not txt.is_file():
+                return f'<p class="masked"><em>{m.group(1)}: left out of the masked report</em></p>'
+            text = txt.read_text(errors="replace")
+            for x in secrets:
+                if len(x) >= 4:
+                    text = text.replace(x, "[hidden]")
+            pic = term_svg(term_screen(text, f.stem, "", "masked"))
+            return f'<figure class="fig">{pic}<figcaption>{m.group(1)}</figcaption></figure>'
+        if f.suffix == ".png":
+            data = base64.b64encode(f.read_bytes()).decode()
+            pic = f'<img alt="{m.group(1)}" src="data:image/png;base64,{data}">'
+        else:
+            pic = f.read_text()
+        return f'<figure class="fig">{pic}<figcaption>{m.group(1)}</figcaption></figure>'
     return _FIG_IMG.sub(sub, html)
+
+# --- terminal screenshots: pentrail draws them itself -----------------------------------
+# A shot becomes a picture of a terminal: the tool's own colours, the command at a prompt,
+# a header (project, label, time, who) and the reason as a caption. Lines can be marked:
+# red for what matters, green for what worked, grey for noise; long output is cut down to
+# the start, the marked lines and the end (the full text stays in the .txt). The SVG is
+# always made; the PNG (for platforms that only take images) is drawn with a console font
+# the system has (Terminus, from console-setup), so no X server, browser or extra tool.
+TERM_COLS, TERM_ROWS = 120, 60
+TERM_BG, TERM_FG, TERM_HEAD, TERM_EDGE = "#0f141c", "#d8dee9", "#171e2b", "#2a3446"
+TERM_MUTED, TERM_DIM, TERM_PROMPT = "#8b95a8", "#5c677d", "#7fb4ff"
+ANSI16 = ("#1c2230", "#ff6b6b", "#7ed491", "#f2c45a", "#6cb6ff", "#c792ea", "#5fd7d0", "#c7ccd6",
+          "#5c677d", "#ff8f8f", "#a3e6b0", "#ffd98a", "#94caff", "#dbb1f5", "#8ae8e2", "#ffffff")
+TERM_MARKS = {"mark": ("#ff6b6b", "#3a1d24"), "ok": ("#7ed491", "#17301f")}     # (bar, row tint)
+TERM_FONT_DIRS = ("/usr/share/consolefonts", "/usr/share/kbd/consolefonts", "/usr/lib/kbd/consolefonts")
+TERM_FONTS = ("Uni2-Terminus{b}20x10", "Lat15-Terminus{b}20x10", "Uni2-Terminus{b}16", "Lat15-Terminus{b}16")
+_TERM_ESC = re.compile(r"(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\"
+                       r"|\x1b[()][0-9A-Za-z]|\x1b[@-Z\\-_]|[\r\b\t\n])")
+
+def _xterm256(n):
+    if n < 16:
+        return ANSI16[n]
+    if n < 232:
+        n -= 16
+        step = lambda v: 0 if v == 0 else 55 + 40 * v
+        return "#%02x%02x%02x" % (step(n // 36), step(n // 6 % 6), step(n % 6))
+    v = 8 + 10 * (n - 232)
+    return "#%02x%02x%02x" % (v, v, v)
+
+def _sgr(params, s):
+    """Apply one SGR sequence (colours, bold, dim, underline, reverse) to the state s."""
+    ps = [int(p) if p.isdigit() else 0 for p in re.split(r"[;:]", params)] if params else [0]
+    i = 0
+    while i < len(ps):
+        p = ps[i]
+        if p == 0:
+            s.update(fg=None, bg=None, bold=False, dim=False, ul=False, rev=False)
+        elif p in (1, 2, 4, 7):
+            s[{1: "bold", 2: "dim", 4: "ul", 7: "rev"}[p]] = True
+        elif p == 22:
+            s["bold"] = s["dim"] = False
+        elif p in (24, 27):
+            s["ul" if p == 24 else "rev"] = False
+        elif 30 <= p <= 37 or 90 <= p <= 97:
+            s["fg"] = ANSI16[p - 30 if p < 90 else p - 82]
+        elif 40 <= p <= 47 or 100 <= p <= 107:
+            s["bg"] = ANSI16[p - 40 if p < 100 else p - 92]
+        elif p in (39, 49):
+            s["fg" if p == 39 else "bg"] = None
+        elif p in (38, 48) and i + 2 < len(ps) and ps[i + 1] == 5:
+            s["fg" if p == 38 else "bg"] = _xterm256(min(255, ps[i + 2]))
+            i += 2
+        elif p in (38, 48) and i + 4 < len(ps) and ps[i + 1] == 2:
+            s["fg" if p == 38 else "bg"] = "#%02x%02x%02x" % tuple(min(255, v) for v in ps[i + 2:i + 5])
+            i += 4
+        i += 1
+
+def term_lines(text):
+    """Terminal text as lines of (char, style) cells, style = (fg, bg, bold, dim, underline):
+    SGR colours kept, other escapes dropped, \\r rewrites the line (progress bars), tabs
+    to the next stop of 8."""
+    s = dict(fg=None, bg=None, bold=False, dim=False, ul=False, rev=False)
+    lines, cur, col = [], [], 0
+    def style():
+        fg, bg = (s["bg"] or TERM_BG, s["fg"] or TERM_FG) if s["rev"] else (s["fg"], s["bg"])
+        return (fg, bg, s["bold"], s["dim"], s["ul"])
+    def put(ch):
+        nonlocal col
+        if col < len(cur):
+            cur[col] = (ch, style())
+        else:
+            cur.extend([(" ", (None, None, False, False, False))] * (col - len(cur)) + [(ch, style())])
+        col += 1
+    for part in _TERM_ESC.split(text):
+        if not part:
+            continue
+        if part == "\n":
+            lines.append(cur)
+            cur, col = [], 0
+        elif part == "\r":
+            col = 0
+        elif part == "\b":
+            col = max(0, col - 1)
+        elif part == "\t":
+            for _ in range(8 - col % 8):
+                put(" ")
+        elif part.startswith("\x1b"):
+            if part.startswith("\x1b[") and part.endswith("m"):
+                _sgr(part[2:-1], s)
+        else:
+            for ch in part:
+                if ch >= " " and ch != "\x7f":
+                    put(ch)
+    if cur:
+        lines.append(cur)
+    while lines and not "".join(c for c, _ in lines[-1]).strip():
+        lines.pop()
+    return lines
+
+TERM_LINE_CELLS = TERM_COLS * 3             # one line is drawn on three rows at most
+
+def _term_plain(line):
+    """A raw line as it reads on screen, to match marks against: escapes out, and a
+    carriage return writes over the line from its start (progress bars)."""
+    out = ""
+    for part in _ESC_SEQ.sub("", line).split("\r"):
+        out = part + out[len(part):]
+    return out
+
+def term_screen(text, title="", right="", caption="", marks=(), keep=TERM_ROWS, full=""):
+    """What a screenshot shows: {title, right, caption, cols, rows: [(cells, mark)]}.
+    marks are (kind, pattern) with kind mark (red), ok (green) or dim (grey); the first
+    kind that matches a line wins. Past 'keep' lines, the screenshot keeps the start,
+    the marked lines with two around each, and the end. Only the lines it draws are
+    parsed, and a line takes three rows at most, so a huge output costs little."""
+    raw = text.split("\n")
+    while raw and not _term_plain(raw[-1]).strip():
+        raw.pop()
+    plain = [_term_plain(line) for line in raw]
+    kinds = [next((kind for order in ("mark", "ok", "dim") for kind, rx in marks if kind == order and rx.search(t)), "")
+             for t in plain]
+    show = set(range(len(raw)))
+    if len(raw) > keep:
+        hot = [i for i, k in enumerate(kinds) if k in ("mark", "ok")]
+        show = set(range(min(len(raw), 12 if hot else keep - 8))) | set(range(len(raw) - 6, len(raw)))
+        for i in hot:
+            if len(show) >= keep:
+                break
+            show.update(range(max(0, i - 2), min(len(raw), i + 3)))
+    muted = (TERM_DIM, None, False, False, False)
+    def note_row(text):
+        return ([(ch, muted) for ch in text[:TERM_COLS]], "gap")
+    rows, last = [], -1
+    for i in sorted(show):
+        if i > last + 1:
+            gap = f"··· {i - last - 1} line(s) not shown"
+            tail = f": all of it in {full} ···" if full else " ···"
+            rows.append(note_row(gap + tail if len(gap + tail) <= TERM_COLS else gap + " ···"))
+        line = raw[i]
+        if len(line) > TERM_LINE_CELLS * 4:                      # escapes count too: cut long before parsing
+            line = re.sub(r"\x1b[^A-Za-z~\\]*$", "", line[:TERM_LINE_CELLS * 4])
+        parsed = term_lines(line)
+        cells = parsed[0] if parsed else []
+        if i == 0 and plain[0].startswith("$ "):                 # the command, at a prompt
+            cells = [("$", (TERM_PROMPT, None, True, False, False)), (" ", (None, None, False, False, False))] + \
+                [(ch, (TERM_FG, None, True, False, False)) for ch, _ in cells[2:]]
+        if kinds[i] == "dim":
+            cells = [(ch, (TERM_DIM, st[1], st[2], False, st[4])) for ch, st in cells]
+        if len(plain[i]) > TERM_LINE_CELLS:
+            cells = cells[:TERM_LINE_CELLS - 30] + [(ch, muted) for ch in f" … {len(plain[i]) - TERM_LINE_CELLS + 30} more characters"]
+        for k in range(0, max(1, len(cells)), TERM_COLS):        # long lines wrap, as in a terminal
+            rows.append((cells[k:k + TERM_COLS], kinds[i]))
+        last = i
+    if last < len(raw) - 1:
+        rows.append(note_row(f"··· {len(raw) - 1 - last} more"))
+    cols = max([60, len(title) + len(right) + 4] + [len(c) for c, _ in rows])
+    return {"title": title, "right": right, "caption": caption, "cols": min(TERM_COLS, cols), "rows": rows}
+
+def _term_runs(cells):
+    """Cells grouped into runs of one style: [(start column, text, style)]."""
+    runs = []
+    for i, (ch, st) in enumerate(cells):
+        if runs and runs[-1][2] == st:
+            runs[-1][1].append(ch)
+        else:
+            runs.append((i, [ch], st))
+    return [(i, "".join(t), st) for i, t, st in runs]
+
+def term_svg(sc):
+    """The screenshot as SVG: a dark terminal window, sharp at any size."""
+    cw, lh, px, head = 7.83, 18, 18, 34
+    cap = 30 if sc["caption"] else 0
+    W = round(2 * px + sc["cols"] * cw)
+    H = head + 12 + lh * len(sc["rows"]) + 12 + cap
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
+           f'aria-label="{_fx(sc["title"])}" font-family="{FIG_MONO}" font-size="13">',
+           f'<title>{_fx(sc["title"] + (": " + sc["caption"] if sc["caption"] else ""))}</title>',
+           f'<rect width="{W}" height="{H}" rx="9" fill="{TERM_BG}" stroke="{TERM_EDGE}"/>',
+           f'<path d="M0,9 a9,9 0 0 1 9,-9 H{W - 9} a9,9 0 0 1 9,9 V{head} H0 z" fill="{TERM_HEAD}"/>',
+           f'<line x1="0" y1="{head}" x2="{W}" y2="{head}" stroke="{TERM_EDGE}"/>',
+           f'<text x="{px}" y="22" fill="{TERM_MUTED}" font-family="{FIG_FONT}" font-size="12">{_fx(sc["title"])}</text>',
+           f'<text x="{W - px}" y="22" text-anchor="end" fill="{TERM_MUTED}" font-family="{FIG_FONT}" '
+           f'font-size="12">{_fx(sc["right"])}</text>']
+    y0 = head + 12
+    for n, (cells, mark) in enumerate(sc["rows"]):
+        top = y0 + n * lh
+        if mark in TERM_MARKS:
+            bar, tint = TERM_MARKS[mark]
+            out.append(f'<rect x="1" y="{top}" width="{W - 2}" height="{lh}" fill="{tint}"/>'
+                       f'<rect x="1" y="{top}" width="3" height="{lh}" fill="{bar}"/>')
+        texts = []
+        for col, text, (fg, bg, bold, dim, ul) in _term_runs(cells):
+            x = round(px + col * cw, 2)
+            if bg:
+                out.append(f'<rect x="{x}" y="{top}" width="{round(len(text) * cw, 2)}" height="{lh}" fill="{bg}"/>')
+            if text.strip():
+                attrs = f' fill="{fg or TERM_FG}"' + (' font-weight="700"' if bold else "") \
+                    + (' opacity="0.6"' if dim else "") + (' text-decoration="underline"' if ul else "")
+                texts.append(f'<tspan x="{x}"{attrs}>{_fx(text)}</tspan>')
+        if texts:
+            out.append(f'<text y="{top + 13}" xml:space="preserve">{"".join(texts)}</text>')
+    if sc["caption"]:
+        y = H - cap
+        out.append(f'<line x1="0" y1="{y}" x2="{W}" y2="{y}" stroke="{TERM_EDGE}"/>'
+                   f'<text x="{px}" y="{y + 19}" fill="{TERM_MUTED}" font-family="{FIG_FONT}" font-size="12">'
+                   f'{_fx(_fit(sc["caption"], 12, W - 2 * px))}</text>')
+    return "\n".join(out) + "\n</svg>\n"
+
+def term_font_file():
+    """The console font a PNG would be drawn with, without reading it (None: SVG only)."""
+    return next((f for d in TERM_FONT_DIRS for name in TERM_FONTS
+                 for f in [Path(d) / (name.format(b="") + ".psf.gz")] if f.is_file()), None)
+
+def termshot_main(argv):
+    """'pentrail _termshot <txt> [title right caption]': auto_shot's picture, drawn in the
+    background after the capture's prompt is back; termshot where there is no font."""
+    txt = Path(argv[0])
+    title, right, caption = (list(argv[1:4]) + ["", "", ""])[:3]
+    pic = write_termshot(txt, title, right, caption)
+    renderer = CFG.get("termshot_cmd", "termshot")
+    if (pic is None or pic.suffix != ".png") and shutil.which(renderer):
+        try:
+            subprocess.run([renderer, "-f", str(txt.with_suffix(".png")), "--", "cat", str(txt)],
+                           capture_output=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return 0
+
+@functools.lru_cache(maxsize=4)
+def term_font(bold=False):
+    """A console font as (width, height, glyphs, {char: glyph}), or None: Terminus from
+    console-setup when it is there (PSF1 or PSF2, read with the standard library)."""
+    import gzip
+    import struct
+    for d in TERM_FONT_DIRS:
+        for name in TERM_FONTS:
+            f = Path(d) / (name.format(b="Bold" if bold else "") + ".psf.gz")
+            try:
+                b = gzip.open(f).read()
+            except OSError:
+                continue
+            if b[:4] == b"\x72\xb5\x4a\x86":
+                _, _, hdr, flags, n, size, h, w = struct.unpack("<8I", b[:32])
+                glyphs = [b[hdr + i * size:hdr + (i + 1) * size] for i in range(n)]
+                table, umap = b[hdr + n * size:], {}
+                if flags & 1:
+                    for i, entry in enumerate(table.split(b"\xff")[:n]):
+                        for ch in entry.split(b"\xfe")[0].decode("utf-8", "ignore"):
+                            umap.setdefault(ch, i)
+            elif b[:2] == b"\x36\x04":
+                mode, h, w = b[2], b[3], 8
+                n = 512 if mode & 1 else 256
+                glyphs = [b[4 + i * h:4 + (i + 1) * h] for i in range(n)]
+                umap, pos, i = {}, 4 + n * h, 0
+                while mode & 6 and pos + 1 < len(b) and i < n:
+                    u = b[pos] | b[pos + 1] << 8
+                    pos += 2
+                    if u == 0xFFFF:
+                        i += 1
+                    elif u < 0xFFFE:
+                        umap.setdefault(chr(u), i)
+            else:
+                continue
+            if "A" in umap or not umap:
+                return w, h, glyphs, umap or {chr(i): i for i in range(min(n, 256))}
+    return None
+
+def term_png(sc):
+    """The screenshot as PNG bytes, drawn with the console font; None without one."""
+    import struct
+    import zlib
+    fonts = {False: term_font(False), True: term_font(True) or term_font(False)}
+    if not fonts[False]:
+        return None
+    cw, ch, _, _ = fonts[False]
+    px, head, rad = 18, ch + 16, 9
+    cap = ch + 14 if sc["caption"] else 0
+    W = 2 * px + sc["cols"] * cw
+    H = head + 12 + ch * len(sc["rows"]) + 12 + cap
+    rgb = lambda c: bytes(int(c[i:i + 2], 16) for i in (1, 3, 5)) + b"\xff"
+    rows = [bytearray(rgb(TERM_BG) * W) for _ in range(H)]
+    def fill(x, y, w, h, colour):
+        px_ = rgb(colour)
+        for r in range(max(0, y), min(H, y + h)):
+            rows[r][x * 4:(x + w) * 4] = px_ * w
+    cache = {}
+    def glyph(c, fg, bg, bold):
+        key = (c, fg, bg, bold)
+        if key not in cache:
+            w, h, glyphs, umap = fonts[bold]
+            g = glyphs[umap.get(c, umap.get("?", 0))]
+            bpr, f, b = (w + 7) // 8, rgb(fg), rgb(bg)
+            cache[key] = [b"".join(f if int.from_bytes(g[r * bpr:(r + 1) * bpr], "big") >> (bpr * 8 - 1 - x) & 1
+                                   else b for x in range(w)) for r in range(h)]
+        return cache[key]
+    def text(x, y, s, fg, bg, bold=False):
+        for i, c in enumerate(s):
+            if x + (i + 1) * cw > W:                         # never past the right edge: rows keep their width
+                break
+            for r, line in enumerate(glyph(c, fg, bg, bold)):
+                if 0 <= y + r < H:
+                    rows[y + r][(x + i * cw) * 4:(x + (i + 1) * cw) * 4] = line
+    fill(0, 0, W, head, TERM_HEAD)
+    fill(0, head, W, 1, TERM_EDGE)
+    title, right = sc["title"], sc["right"]
+    room = sc["cols"] - len(right) - 3
+    text(px, (head - ch) // 2, title if len(title) <= room else title[:room - 1] + "…", TERM_MUTED, TERM_HEAD)
+    text(W - px - len(right) * cw, (head - ch) // 2, right, TERM_MUTED, TERM_HEAD)
+    y0 = head + 12
+    for n, (cells, mark) in enumerate(sc["rows"]):
+        top = y0 + n * ch
+        rowbg = TERM_BG
+        if mark in TERM_MARKS:
+            bar, rowbg = TERM_MARKS[mark]
+            fill(1, top, W - 2, ch, rowbg)
+            fill(1, top, 3, ch, bar)
+        for col, run, (fg, bg, bold, dim, ul) in _term_runs(cells):
+            colour = fg or TERM_FG
+            if dim:                                         # half way to the background
+                colour = "#%02x%02x%02x" % tuple((int(colour[i:i + 2], 16) + int(TERM_BG[i:i + 2], 16)) // 2
+                                                 for i in (1, 3, 5))
+            text(px + col * cw, top, run, colour, bg or rowbg, bold)
+            if ul:
+                fill(px + col * cw, top + ch - 2, len(run) * cw, 1, colour)
+    if sc["caption"]:
+        y = H - cap
+        fill(0, y, W, 1, TERM_EDGE)
+        c = sc["caption"]
+        room = sc["cols"]
+        text(px, y + (cap - ch) // 2, c if len(c) <= room else c[:room - 1] + "…", TERM_MUTED, TERM_BG)
+    for x0, y0_, dx, dy in ((0, 0, 1, 1), (W - 1, 0, -1, 1), (0, H - 1, 1, -1), (W - 1, H - 1, -1, -1)):
+        for i in range(rad):                                # round corners, see-through outside
+            for j in range(rad):
+                if (rad - i - 0.5) ** 2 + (rad - j - 0.5) ** 2 > rad * rad:
+                    x, y = x0 + dx * i, y0_ + dy * j
+                    rows[y][x * 4:x * 4 + 4] = b"\x00\x00\x00\x00"
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+def write_termshot(txt, title="", right="", caption="", marks=()):
+    """Draw the .txt evidence as <same name>.svg and, with a console font, .png. Returns
+    the picture to point at (the PNG when there is one), or None when neither was made."""
+    try:
+        sc = term_screen(txt.read_text(errors="replace"), title, right, caption, marks, full=txt.name)
+        svg = txt.with_suffix(".svg")
+        svg.write_text(term_svg(sc))
+        png = term_png(sc)
+        if png:
+            txt.with_suffix(".png").write_bytes(png)
+            return txt.with_suffix(".png")
+        return svg
+    except (OSError, ValueError, IndexError, MemoryError) as e:
+        warn(f"Could not draw the screenshot ({e}); the text evidence is kept.")
+        return None
+
+# --- browser: log in by hand, keep the tokens, screenshot what settles --------------------
+# 'pentrail browser <url>' opens Firefox with a fresh profile inside the project and
+# drives it over WebDriver BiDi (the W3C protocol, a WebSocket spoken with the standard
+# library). Every request a page makes stops at pentrail first: in scope (or your own
+# machine, or a host you --allow, such as a single sign-on page) it goes on; anything
+# else is blocked in strict mode, as the scope guard does for commands. While you log in,
+# pentrail keeps what it sees on in-scope hosts: bearer tokens and JWTs in requests, auth
+# cookies (HttpOnly too), tokens a page stores, the paths a page calls, and a screenshot
+# whenever a page settles. Tokens become credentials (an assistant only sees them masked)
+# that 'shot' fills in without showing them: -H 'Authorization: Bearer {{jwt}}'.
+BROWSERS = ("firefox-esr", "firefox")
+JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
+AUTH_COOKIE = re.compile(r"sess|^sid$|token|auth|jwt|login|remember|jsession|phpsess|laravel|asp\.net", re.I)
+TOKEN_PLACEHOLDER = re.compile(r"\{\{(jwt|bearer|cookie)(?::([A-Za-z0-9._:-]+))?\}\}")
+_STATIC_URL = re.compile(r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|mp4|webm)(?:[?#]|$)", re.I)
+_URL_SECRET = re.compile(r"([?&#;](?:access_token|id_token|refresh_token|token|auth|jwt|code|session|sessionid|sid"
+                         r"|key|apikey|api_key|password|passwd|pass|secret|signature|sig)=)([^&#\s]+)", re.I)
+
+def url_clean(url):
+    """A URL as pentrail prints and keeps it: token-like query values and JWTs hidden."""
+    return JWT_RE.sub("[jwt]", _URL_SECRET.sub(lambda m: m.group(1) + "[secret]", url))
+FIREFOX_PREFS = {
+    "browser.shell.checkDefaultBrowser": False, "browser.startup.homepage_override.mstone": "ignore",
+    "browser.aboutwelcome.enabled": False, "browser.startup.page": 0, "browser.newtabpage.enabled": False,
+    "datareporting.policy.dataSubmissionEnabled": False, "datareporting.healthreport.uploadEnabled": False,
+    "toolkit.telemetry.enabled": False, "app.update.enabled": False, "app.normandy.enabled": False,
+    "browser.safebrowsing.malware.enabled": False, "browser.safebrowsing.phishing.enabled": False,
+    "browser.safebrowsing.downloads.enabled": False, "network.captive-portal-service.enabled": False,
+    "network.connectivity-service.enabled": False, "extensions.pocket.enabled": False,
+    "browser.region.update.enabled": False, "signon.rememberSignons": False,
+    "browser.tabs.warnOnClose": False, "remote.active-protocols": 1,
+}
+
+class WebSocket:
+    """A small WebSocket client (RFC 6455) for the browser: masked text frames out;
+    text, ping and close in. recv(timeout) gives None when nothing came."""
+    def __init__(self, url, timeout=15):
+        import socket
+        u = urlsplit(url)
+        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
+        self.buf = bytearray()
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET {u.path or '/'} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\n"
+                           "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise OSError("the browser closed the connection during the handshake")
+            self.buf += chunk
+        head, _, rest = bytes(self.buf).partition(b"\r\n\r\n")
+        self.buf = bytearray(rest)
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        if b" 101 " not in head.split(b"\r\n", 1)[0] + b" " or accept not in head:
+            raise OSError("no WebSocket answer from the browser")
+
+    def send(self, data, opcode=1):
+        import struct
+        data = data.encode() if isinstance(data, str) else bytes(data)
+        n = len(data)
+        head = bytes([0x80 | opcode]) + (bytes([0x80 | n]) if n < 126 else
+                                         bytes([0x80 | 126]) + struct.pack(">H", n) if n < 65536 else
+                                         bytes([0x80 | 127]) + struct.pack(">Q", n))
+        mask = os.urandom(4)
+        body = (int.from_bytes(data, "big") ^ int.from_bytes((mask * (n // 4 + 1))[:n], "big")).to_bytes(n, "big") \
+            if n else b""
+        self.sock.sendall(head + mask + body)
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(65536, n - len(self.buf)))
+            if not chunk:
+                raise EOFError("the browser closed the connection")
+            self.buf += chunk
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def recv(self, timeout=None):
+        import socket
+        import struct
+        msg = b""
+        while True:
+            if not self.buf and not msg:                # wait for a message, at most 'timeout'
+                self.sock.settimeout(None if timeout is None else max(0.01, timeout))
+                try:
+                    chunk = self.sock.recv(65536)
+                except (socket.timeout, BlockingIOError):
+                    return None
+                if not chunk:
+                    raise EOFError("the browser closed the connection")
+                self.buf += chunk
+            self.sock.settimeout(30)                    # a message that started arrives whole
+            b0, b1 = self._read(2)
+            op, n = b0 & 0x0F, b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            mask = self._read(4) if b1 & 0x80 else None
+            data = self._read(n)
+            if mask:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if op == 8:
+                raise EOFError("the browser closed the connection")
+            if op == 9:
+                self.send(data, 10)
+            elif op in (0, 1, 2):
+                msg += data
+                if b0 & 0x80:
+                    return msg.decode("utf-8", "replace")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+class Bidi:
+    """WebDriver BiDi over a WebSocket: send() without waiting, call() for an answer;
+    events that arrive meanwhile wait in a queue for next_event()."""
+    def __init__(self, ws):
+        self.ws, self.n, self.queue = ws, 0, []
+
+    def send(self, method, params=None):
+        self.n += 1
+        self.ws.send(json.dumps({"id": self.n, "method": method, "params": params or {}}))
+        return self.n
+
+    def call(self, method, params=None, timeout=30):
+        mid, end = self.send(method, params), time.time() + timeout
+        while time.time() < end:
+            raw = self.ws.recv(max(0.05, end - time.time()))
+            msg = json.loads(raw) if raw else {}
+            if msg.get("id") == mid:
+                if msg.get("type") == "error":
+                    raise RuntimeError(f"{method}: {msg.get('error')} {msg.get('message', '')}".strip())
+                return msg.get("result") or {}
+            if msg.get("type") == "event":
+                self.queue.append(msg)
+        raise TimeoutError(f"{method}: no answer from the browser")
+
+    def next_event(self, timeout):
+        if self.queue:
+            return self.queue.pop(0)
+        end = time.time() + timeout
+        while True:
+            raw = self.ws.recv(max(0.05, end - time.time()))
+            if raw is None:
+                return None
+            msg = json.loads(raw)
+            if msg.get("type") == "event":
+                return msg
+
+def jwt_info(token):
+    """A JWT's header and claims, decoded but not verified ({} when it is not one)."""
+    try:
+        def part(s):
+            return json.loads(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)))
+        head, body = token.split(".")[:2]
+        h, c = part(head), part(body)
+        return {"header": h, "claims": c} if isinstance(h, dict) and isinstance(c, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+def jwt_who(info):
+    c = info.get("claims", {})
+    return str(next((c[k] for k in ("email", "preferred_username", "upn", "username", "unique_name", "name", "sub")
+                     if c.get(k)), ""))[:80]
+
+def jwt_summary(info):
+    """One line about a JWT: who, roles, algorithm, expiry."""
+    h, c = info.get("header", {}), info.get("claims", {})
+    roles = c.get("roles") or c.get("role") or c.get("groups") or c.get("scope") or c.get("scp")
+    if roles:
+        roles = ",".join(map(str, roles)) if isinstance(roles, (list, tuple)) else str(roles)
+    bits = [f"{jwt_who(info) or '?'}"] + ([f"roles {roles[:60]}"] if roles else []) + [f"alg {h.get('alg', '?')}"]
+    exp = c.get("exp")
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+        exp = exp / 1000 if exp > 1e11 else exp                 # some issuers write milliseconds
+        try:
+            when = f"{datetime.fromtimestamp(exp):%Y-%m-%d %H:%M}"
+        except (ValueError, OverflowError, OSError):
+            when = str(c.get("exp"))
+        left = exp - time.time()
+        bits.append(f"expires {when}" + (" (expired)" if left < 0 else f" (in {int(left // 60)} min)" if left < 86400 else ""))
+    else:
+        bits.append("no expiry")
+    return ", ".join(bits)
+
+def jwt_leads(info):
+    """What is worth a closer look in a JWT, as (lead text, severity)."""
+    if not info:                                        # not a JWT: nothing to say about it
+        return []
+    h, c, out = info.get("header", {}), info.get("claims", {}), []
+    alg = str(h.get("alg", "")).lower()
+    if alg in ("none", ""):
+        out.append(("JWT signed with alg 'none': check whether the server accepts unsigned tokens", "high"))
+    elif alg.startswith("hs"):
+        out.append((f"JWT signed with {h['alg']} (one shared secret): how strong is that secret?", "medium"))
+    for k in ("jku", "x5u", "kid", "jwk"):
+        if k in h:
+            out.append((f"JWT header has '{k}': check how the server uses it to find the key", "medium"))
+    if "exp" not in c:
+        out.append(("JWT without an expiry (no exp claim)", "medium"))
+    elif isinstance(c.get("exp"), (int, float)) and isinstance(c.get("iat"), (int, float)) \
+            and c["exp"] - c["iat"] > 7 * 86400 * (1000 if c["exp"] > 1e11 else 1):
+        days = (c["exp"] - c["iat"]) / (86400000 if c["exp"] > 1e11 else 86400)
+        out.append((f"JWT valid for {int(days)} days", "low"))
+    secret = [k for k in c if re.search(r"pass|secret|ssn|card", str(k), re.I)]
+    if secret:
+        out.append((f"JWT payload holds {', '.join(secret[:3])} (anyone holding the token can read it)", "medium"))
+    return out
+
+class BrowserRun:
+    """One browser session: the decision on every request, and what it keeps (tokens,
+    paths, screenshots). It answers through 'send' and does work that needs an answer
+    (storage, screenshots) through 'call', so it runs the same against a test double."""
+    def __init__(self, d, scope, allow=(), mode="strict", send=None, call=None, shots=30, log=None):
+        self.d, self.scope, self.mode = d, scope, mode
+        self.allow = [a.lower().lstrip("*.") for a in allow]
+        self.send, self.call, self.max_shots = send, call, shots
+        self.log = log or (lambda line: print(line, flush=True))
+        self.tokens = {}                    # secret -> {kind, host, where, user, url, first}
+        self.paths, self.requests = [], {}  # paths: (method, url, status)
+        self.blocked, self.outside = {}, {}  # host -> (why, count)
+        self.shots, self.seen_png, self.jobs, self.lines = [], set(), {}, []
+
+    def note(self, line):
+        self.lines.append(f"{datetime.now():%H:%M:%S}  {_ESC_SEQ.sub('', line)}")
+        self.log(line)
+
+    def verdict(self, url):
+        """(go on, the verdict) for a request: in scope, your own machine or --allow'ed
+        goes on; the rest only when the scope guard is warn or off."""
+        u = urlsplit(url)
+        if u.scheme not in ("http", "https", "ws", "wss"):
+            return True, "internal"
+        host = (u.hostname or "").lower()
+        v = self.scope.verdict(host)
+        if v in ("in", "self", "allow"):
+            return True, v
+        if any(host == a or host.endswith("." + a) for a in self.allow):
+            return True, "allowed by you"
+        return self.mode in ("warn", "off"), {"out": "out of scope", "conflict": "a scope conflict",
+                                              "unknown": "not in the scope", "none": "no scope"}.get(v, v)
+
+    def keep(self, url):
+        """Tokens and paths are kept only from hosts in the scope (and your own machine)."""
+        return self.scope.verdict((urlsplit(url).hostname or "").lower()) in ("in", "self")
+
+    def token(self, secret, kind, where, url, user=""):
+        secret = secret.strip()
+        if len(secret) < 12 or secret in self.tokens:
+            return
+        host = (urlsplit(url).hostname or "").lower()
+        info = jwt_info(secret) if kind == "jwt" else {}
+        self.tokens[secret] = {"kind": kind, "host": host, "where": where, "url": url, "first": _now(),
+                               "user": user or jwt_who(info), "info": info}
+        # never the token itself: when an assistant runs the browser, this output is what it reads
+        what = {"jwt": "JWT", "bearer": "bearer token", "cookie": "session cookie"}[kind]
+        self.note(f"{G}{SYM['new']} {what}{N} " + (where[7:] if kind == "cookie" else f"in {where}")
+                  + f" on {host}" + (f": {jwt_summary(info)}" if info else ""))
+
+    def scan_text(self, text, where, url):
+        for m in JWT_RE.finditer(text or ""):
+            self.token(m.group(0), "jwt", where, url)
+
+    def on_request(self, p):
+        req = p.get("request", {})
+        url, rid = req.get("url", ""), req.get("request")
+        go, why = self.verdict(url)
+        if p.get("isBlocked") and rid:
+            self.send("network.continueRequest" if go else "network.failRequest", {"request": rid})
+        host = (urlsplit(url).hostname or "").lower()
+        if not go:
+            first = host not in self.blocked
+            self.blocked[host] = (why, self.blocked.get(host, ("", 0))[1] + 1)
+            if first:
+                self.note(f"{R}{SYM['err']} blocked{N} {host} ({why})  {DIM}--allow {host} if the login needs it{N}")
+            return
+        if why in ("out of scope", "a scope conflict", "not in the scope", "no scope"):
+            if host not in self.outside:
+                self.note(f"{Y}{SYM['warn']} outside the scope{N} {host} ({why}; the guard is {self.mode})")
+            self.outside[host] = (why, self.outside.get(host, ("", 0))[1] + 1)
+        if not self.keep(url):
+            return
+        self.requests[rid] = (req.get("method", "GET"), url)
+        self.scan_text(url, "the URL", url)                 # /callback?access_token=eyJ...
+        for m in _URL_SECRET.finditer(url):
+            if m.group(1)[1:-1].lower() in ("access_token", "id_token", "token", "auth") and not JWT_RE.fullmatch(m.group(2)):
+                self.token(m.group(2), "bearer", f"the URL parameter {m.group(1)[1:-1]}", url)
+        for h in req.get("headers", []):
+            name, value = h.get("name", "").lower(), (h.get("value") or {}).get("value", "")
+            if name == "authorization" and value.lower().startswith("bearer "):
+                tok = value[7:].strip()
+                self.token(tok, "jwt" if JWT_RE.fullmatch(tok) else "bearer", "the Authorization header", url)
+            elif name != "cookie":
+                self.scan_text(value, f"the {h.get('name')} header", url)
+        for c in req.get("cookies", []):
+            value = (c.get("value") or {}).get("value", "")
+            if JWT_RE.fullmatch(value):
+                self.token(value, "jwt", f"cookie {c.get('name')}", url)
+            elif AUTH_COOKIE.search(c.get("name", "")):
+                self.token(f"{c.get('name')}={value}", "cookie", f"cookie {c.get('name')}", url)
+
+    def on_response(self, p):
+        req, resp = p.get("request", {}), p.get("response", {})
+        method, url = self.requests.pop(req.get("request"), (None, None))
+        if not url:
+            return
+        status = resp.get("status")
+        if not _STATIC_URL.search(url):
+            self.paths.append((method, url_clean(url), status))
+            self.note(f"{DIM}{status or '?':>3} {method:<6} {url_clean(url)[:110]}{N}")
+        for h in resp.get("headers", []):
+            name, value = h.get("name", "").lower(), (h.get("value") or {}).get("value", "")
+            if name == "set-cookie":
+                cname, _, rest = value.partition("=")
+                cval = rest.split(";", 1)[0]
+                if JWT_RE.fullmatch(cval):
+                    self.token(cval, "jwt", f"cookie {cname}", url)
+                elif AUTH_COOKIE.search(cname) and cval:
+                    self.token(f"{cname}={cval}", "cookie", f"cookie {cname}", url)
+            else:
+                self.scan_text(value, f"the {h.get('name')} response header", url)
+
+    def on_settle(self, p):
+        """A page loaded or changed route: once it has been quiet a moment, read its
+        storage and take a screenshot."""
+        if p.get("context") and self.keep(p.get("url", "")):
+            self.jobs[p["context"]] = (time.time() + 1.2, p["url"])
+
+    def on_event(self, msg):
+        m, p = msg.get("method", ""), msg.get("params") or {}
+        if m == "network.beforeRequestSent":
+            self.on_request(p)
+        elif m == "network.responseCompleted":
+            self.on_response(p)
+        elif m in ("browsingContext.load", "browsingContext.historyUpdated", "browsingContext.fragmentNavigated"):
+            self.on_settle(p)
+
+    def run_jobs(self, force=False):
+        for ctx, (due, url) in list(self.jobs.items()):
+            if force or time.time() >= due:
+                del self.jobs[ctx]
+                self.settled(ctx, url)
+
+    def settled(self, ctx, url):
+        try:
+            res = self.call("script.evaluate", {
+                "expression": "(() => { const o = {}; for (const [n, s] of [['localStorage', localStorage], "
+                              "['sessionStorage', sessionStorage]]) for (let i = 0; i < s.length; i++) "
+                              "o[n + ' ' + s.key(i)] = s.getItem(s.key(i)); return JSON.stringify(o); })()",
+                "target": {"context": ctx}, "awaitPromise": False, "resultOwnership": "none"})
+            stored = json.loads((res.get("result") or {}).get("value") or "{}")
+            for key, value in stored.items():
+                for m in JWT_RE.finditer(str(value)):
+                    self.token(m.group(0), "jwt", key, url)
+        except (RuntimeError, TimeoutError, ValueError):
+            pass
+        if len(self.shots) >= self.max_shots:
+            return
+        try:
+            data = base64.b64decode(self.call("browsingContext.captureScreenshot", {"context": ctx}).get("data", ""))
+        except (RuntimeError, TimeoutError, ValueError):
+            return
+        digest = hashlib.sha256(data).hexdigest()
+        if data and digest not in self.seen_png:
+            self.seen_png.add(digest)
+            self.shots.append((url_clean(url), data))
+            self.note(f"{M}{SYM['shot']}{N} screenshot {len(self.shots)}: {url_clean(url)[:100]}")
+
+def browser_exe():
+    return next((p for p in (shutil.which(b) for b in BROWSERS) if p), None)
+
+def fill_tokens(d, st, words, default_host=""):
+    """(words, {secret: placeholder}): a command line with {{jwt}}, {{bearer}} and
+    {{cookie}} (or {{jwt:<host>}}) filled with the newest such credential for that host
+    (the command's host, else the active box). A JWT is a bearer token too. Dies naming
+    the gap when there is none. The record keeps the placeholders, and the caller puts
+    them back into whatever the tool prints."""
+    used = {}
+    kinds = {"jwt": ("jwt",), "bearer": ("bearer", "jwt"), "cookie": ("cookie",)}
+    def fill(m):
+        kind, host = m.group(1), (m.group(2) or default_host or "").lower()
+        h, keys = _host_keys(st, host)
+        cands = [c for c in _norm_creds(st) if c.get("kind") in kinds[kind] and c.get("secret")
+                 and (not host or (c.get("host") or "").lower() in keys)]
+        if not cands:
+            die(f"No {kind} for {host or 'this project'} yet: log in with 'pentrail browser <url>' first "
+                "(or 'pentrail cred add' it).", 2)
+        used[cands[-1]["secret"]] = m.group(0)
+        return cands[-1]["secret"]
+    return [TOKEN_PLACEHOLDER.sub(fill, w) for w in words], used
+
+def cmd_browser(args):
+    """Open a browser for in-scope recon and login: requests outside the scope are
+    blocked, tokens, paths and screenshots are kept. See the comment above BROWSERS."""
+    d = require_engagement()
+    st = load_state(d)
+    scope, by, why = Scope(d, st), actor(getattr(args, "by", None)), clean_why(getattr(args, "why", ""))
+    if st.get("halted"):                 # the kill switch holds for the browser too, as for shot and capture
+        log_event("panic", f"blocked while halted: browser {args.url or ''}".rstrip(), d, by)
+        err("BLOCKED: pentrail is halted (panic). Nothing new touches a target until the tester clears it: "
+            "pentrail panic --clear")
+        sys.exit(3)
+    url = args.url or (f"http://{st['target']}/" if st.get("target") else "")
+    if not url:
+        die("Usage: pentrail browser <url>   (no active box to start from)")
+    if "://" not in url:
+        url = "http://" + url
+    if not scope.defined:
+        die("No scope yet: the browser only goes where the scope allows. 'pentrail scope add <host>' first.")
+    host = (urlsplit(url).hostname or "").lower()
+    if by and (args.allow or args.proxy):
+        log_event("scope", f"blocked: browser {url}  [--allow/--proxy as {by}]", d, by)
+        err(f"BLOCKED: --allow and --proxy widen where the browser goes; that is yours to decide, and this runs "
+            f"as {by}. Not opened.")
+        sys.exit(3)
+    allow = [a.lower().lstrip("*.") for a in args.allow or ()]
+    v = scope.verdict(host)
+    if v not in ("in", "self", "allow") and not any(host == a or host.endswith("." + a) for a in allow):
+        log_event("scope", f"blocked: browser {url}  [{host} {v}]", d, by)
+        err(f"BLOCKED: {host} is {'out of scope' if v == 'out' else 'not in the scope'}. Not opened.")
+        sys.exit(3)
+    rule = "web_content_discovery" if args.headless else "browser_login"
+    if by and (pete_rules(d) or RULE_DEFAULTS).get(rule) == "deny":
+        log_event("scope", f"blocked: browser {url}  [PeTe rule {rule}: deny]", d, by)
+        err(f"BLOCKED: {rule} is 'deny' in the PeTe rules (0-scope/scope.md), and this runs as {by}. Not opened.")
+        sys.exit(3)
+    exe = browser_exe()
+    if not exe:
+        die("No Firefox found: sudo apt install firefox-esr   (pentrail drives it over WebDriver BiDi)")
+    phase = st.get("phase", "enum")
+    ev = evidence_dir(d, phase)
+    start = datetime.now()
+    base = f"{d.name}_{start:%Y-%m-%d_%H%M%S}_browser-{re.sub(r'[^A-Za-z0-9.-]', '-', host)[:40]}"
+    profile = d / ".browser" / f"profile-{os.getpid()}"         # inside the project: a snap Firefox can read it
+    profile.mkdir(parents=True, exist_ok=True)
+    (profile / "user.js").write_text("".join(f"user_pref({json.dumps(k)}, {json.dumps(v)});\n"
+                                             for k, v in FIREFOX_PREFS.items()))
+    errlog = open(profile / "browser.log", "w")
+    _exit_on_sigterm()                   # panic: the 'finally' below closes Firefox instead of orphaning it
+    proc = subprocess.Popen([exe, "--new-instance", "--profile", str(profile), "--remote-debugging-port", "0"]
+                            + (["--headless"] if args.headless else []) + ["about:blank"],
+                            stdin=subprocess.DEVNULL, stdout=errlog, stderr=errlog, start_new_session=True)
+    mode = guard_mode()
+    run = None
+    try:
+        ws_url, end = None, time.time() + 40
+        while not ws_url and time.time() < end and proc.poll() is None:
+            m = re.search(r"WebDriver BiDi listening on (ws://\S+)", _read(profile / "browser.log"))
+            ws_url = m.group(1) if m else None
+            time.sleep(0.2)
+        if not ws_url:
+            tail = "\n".join(_read(profile / "browser.log").strip().splitlines()[-6:])
+            die("Firefox did not open its WebDriver BiDi port" + (f":\n{tail}" if tail else "."))
+        try:
+            bidi = Bidi(WebSocket(ws_url.rstrip("/") + "/session"))
+            caps = {"acceptInsecureCerts": True}
+            if args.proxy:
+                caps["proxy"] = {"proxyType": "manual", "httpProxy": args.proxy, "sslProxy": args.proxy}
+            bidi.call("session.new", {"capabilities": {"alwaysMatch": caps}})
+            bidi.call("session.subscribe", {"events": ["network.beforeRequestSent", "network.responseCompleted",
+                                                       "browsingContext.load", "browsingContext.historyUpdated",
+                                                       "browsingContext.fragmentNavigated"]})
+            bidi.call("network.addIntercept", {"phases": ["beforeRequestSent"]})
+            ctx = bidi.call("browsingContext.getTree", {"maxDepth": 0})["contexts"][0]["context"]
+        except (OSError, EOFError, RuntimeError, KeyError, IndexError, ValueError) as e:
+            die(f"Could not drive Firefox over WebDriver BiDi: {e}. Nothing was recorded.")
+        run = BrowserRun(d, scope, allow, mode, bidi.send, bidi.call, args.shots)
+        _running_mark(d, {"cmd": f"browser {url}", "via": by, "since": _now(), "source": "browser", "label": host})
+        bidi.send("browsingContext.navigate", {"context": ctx, "url": url, "wait": "none"})
+        info(f"Browser on {url}  (scope guard {mode}" + (f", also allowed: {', '.join(args.allow)}" if args.allow else "")
+             + ")")
+        if not args.headless:
+            print(f"    {DIM}Log in as you normally would. pentrail keeps the tokens, paths and screenshots of "
+                  f"in-scope pages.{N}\n    {DIM}Close the window (or Ctrl-C here) when you are done.{N}")
+        stop = time.time() + args.seconds if args.seconds else None
+        while proc.poll() is None and (stop is None or time.time() < stop):
+            msg = bidi.next_event(0.25)
+            try:
+                if msg:
+                    run.on_event(msg)
+                else:
+                    run.run_jobs()
+            except (EOFError, OSError, KeyboardInterrupt):
+                raise
+            except Exception as e:                       # one odd event: note it, keep the session
+                run.note(f"{Y}{SYM['warn']}{N} skipped an event pentrail could not read ({type(e).__name__}: {e})")
+        if proc.poll() is None:                          # --for ran out: look once more, then close
+            run.run_jobs(force=True)
+            try:
+                bidi.call("browser.close", {}, timeout=5)
+            except (RuntimeError, TimeoutError, EOFError, OSError):
+                pass
+    except (EOFError, OSError):
+        pass                                             # the window was closed: keep what was seen
+    except KeyboardInterrupt:
+        if run:
+            try:
+                run.run_jobs(force=True)
+            except (RuntimeError, TimeoutError, EOFError, OSError):
+                pass
+    finally:
+        _running_mark(d, None)
+        try:
+            proc.terminate()
+            proc.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+        errlog.close()
+        shutil.rmtree(profile, ignore_errors=True)       # its cookies and storage: kept below, or gone
+        try:
+            profile.parent.rmdir()                       # .browser/, when no other session uses it
+        except OSError:
+            pass
+    if run is None:
+        return
+    browser_save(d, run, url, ev, base, start, by, why, args)
+
+def browser_save(d, run, url, ev, base, start, by, why, args):
+    """Record a browser session: the command, its log, screenshots, paths, tokens (as
+    credentials, and as loot/tokens.env for your shell), leads from the JWTs."""
+    shots = []
+    for i, (page, data) in enumerate(run.shots, 1):
+        slug = re.sub(r"[^A-Za-z0-9.-]+", "-", (urlsplit(page).path or "/").strip("/"))[:40] or "root"
+        f = ev / f"{base}-{i:02d}-{slug}.png"
+        f.write_bytes(data)
+        shots.append(f)
+    log = ev / f"{base}.txt"
+    lines = [f"$ pentrail browser {url_clean(url)}", f"# {start:%Y-%m-%d %H:%M:%S} - {_now()}  scope guard {run.mode}"
+             + (f", allowed: {', '.join(run.allow)}" if run.allow else "")]
+    lines += [f"{s or '-':>3} {m:<6} {u}" for m, u, s in run.paths]
+    lines += [f"blocked {h} ({w}, {n} request(s))" for h, (w, n) in sorted(run.blocked.items())]
+    lines += [f"outside the scope {h} ({w}, {n} request(s))" for h, (w, n) in sorted(run.outside.items())]
+    lines += [f"{t['kind']} from {t['where']} on {t['host']}: "
+              + (jwt_summary(t["info"]) if t["info"] else t["user"] or "-") for t in run.tokens.values()]
+    lines += [f"screenshot {rel(d, f)}" for f in shots]
+    lines += ["", "# session"] + run.lines
+    log.write_text(redact_text("\n".join(lines) + "\n")[0])
+    phase = load_state(d).get("phase", "enum")
+    with locked(d):
+        st = load_state(d)
+        scope = Scope(d, st)
+        seg = {"cmd": f"browser {url}", "ts": start.timestamp(), "end": time.time(), "rc": 0, "via": by,
+               "why": why, "marked": True}
+        ctx = _cmd_context(f"browser {url}", scope)
+        F = {"ports": [], "web": [(None, u, s, "") for _, u, s in run.paths], "names": [], "hosts": [],
+             "vulns": [], "creds": [], "facts": {}}
+        n = new_counts()
+        apply_findings(d, st, F, ctx, scope, seg, phase, rel(d, log), n)
+        cid = add_command(st, seg, phase, rel(d, log), ctx["hosts"], f"browser {url}")
+        c = cmd_by_id(st, cid)
+        if shots:
+            c["shot"] = rel(d, shots[-1])
+        for secret, t in run.tokens.items():
+            if add_cred(st, cred_entry(t["user"], secret, t["host"], src=f"browser #{cid}", kind=t["kind"])):
+                n["creds"] += 1
+            for desc, sev in jwt_leads(t["info"]):
+                if add_vector(d, st, f"{desc} ({t['host']}, #{cid})", t["host"], sig=f"jwt|{t['host']}|{desc}",
+                              ptype="jwt", by=cid, sev=sev):
+                    n["vectors"] += 1
+        save_state(d, st)
+        creds = [x for x in _norm_creds(st) if x.get("kind") in ("jwt", "bearer", "cookie")]
+    if creds:                                            # for your shell: source loot/tokens.env
+        loot = d / "loot"
+        loot.mkdir(exist_ok=True)
+        env = ["# tokens pentrail kept from 'pentrail browser' (newest last); source this file"]
+        for x in creds:
+            name = re.sub(r"[^A-Z0-9]+", "_", f"{x['kind']}_{x.get('host', '')}".upper()).strip("_")
+            env.append(f"export {name}={shlex.quote(x['secret'])}")
+        for kind in ("jwt", "bearer", "cookie"):
+            last = [x for x in creds if x["kind"] == kind]
+            if last:
+                env.append(f"export {kind.upper()}={shlex.quote(last[-1]['secret'])}")
+        f = loot / "tokens.env"
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)     # private from the first byte
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(env) + "\n")
+        f.chmod(0o600)
+    log_event("browser", f"{url}: {len(run.paths)} path(s), {len(run.tokens)} token(s), {len(shots)} screenshot(s), "
+              f"{sum(x[1] for x in run.blocked.values())} request(s) blocked -> {rel(d, log)}"
+              + (f"  why: {why}" if why else ""), d, by)
+    print()
+    ok(f"Browser session #{cid}: {rel(d, log)}")
+    report_counts(n)
+    if run.blocked:
+        print(f"    {DIM}blocked: {', '.join(sorted(run.blocked))}  (--allow <host> if the login needed one){N}")
+    if run.tokens:
+        print(f"    {DIM}use them without showing them: pentrail shot -- curl -H 'Authorization: Bearer {{{{jwt}}}}' "
+              f"{url}   ;   in your shell: source loot/tokens.env{N}")
 
 # --- export: Markdown -> styled HTML (print it, or let a converter make the PDF) -------
 REPORT_CSS = """
@@ -5252,7 +6536,7 @@ sub { color: var(--muted); }
 .sev-low { background:#2e7d32; } .sev-info { background:#546e7a; }
 .cover { border-bottom: 1px solid var(--line); margin-bottom: 20px; padding-bottom: 12px; }
 figure.fig { margin: 14px 0 22px; page-break-inside: avoid; }
-figure.fig svg { display: block; max-width: 100%; height: auto; }
+figure.fig svg, figure.fig img { display: block; max-width: 100%; height: auto; border: 0; }
 figure.fig figcaption { color: var(--muted); font-size: 9pt; margin-top: 6px; }
 @media print { body { padding: 0; max-width: none; } h2 { page-break-before: auto; } a { color: inherit; } }
 """
@@ -5342,10 +6626,11 @@ def md_to_html(md):
     flush()
     return "\n".join(out)
 
-def export_html(d, md_file, st):
-    """report.md -> report.html next to it, styled for screen and print."""
+def export_html(d, md_file, st, mask=False):
+    """report.md -> report.html next to it, styled for screen and print. Masked, the
+    screenshots it carries are drawn again from their text with the secrets hidden."""
     import html as _h
-    body = inline_figures(md_to_html(_read(md_file)), md_file.parent)
+    body = inline_figures(md_to_html(_read(md_file)), md_file.parent, _secrets(st) if mask else ())
     title = f"Penetration test report - {d.name}"
     page = (f"<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n"
             f"<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
@@ -5444,9 +6729,40 @@ def _web_scheme(p):
         return "https" if ("https" in key or "ssl" in svc or port in (443, 8443)) else "http"
     return None
 
-def _host_steps(h):
-    """[(port, service, [step, ...])] for a host's open ports."""
-    out = []
+# Your own steps ('pentrail step add'): checks you add to a project, next to the
+# playbook's. They are part of the record, so 'next --steps', PeTe's plan (next --json)
+# and 'pentrail round' all take them up, for every host with that port or service open.
+STEP_ALIASES = {"smb": ("microsoft-ds", "netbios-ssn"), "http": ("http", "https"), "https": ("https",),
+                "winrm": ("wsman",)}
+STEP_USAGE = ('Usage: pentrail step  |  step add <port|service|web> "<command with {t}, {url} or {name}>" '
+              '[--why "<what for>"]  |  step rm <S-id>')
+
+def _own_step_on(on, p):
+    """Does an own step for 'on' (a port, a service, 'web', 'smb') go with port entry p?"""
+    on = str(on).lower()
+    if on.isdigit():
+        return p["port"] == int(on)
+    if on == "web":
+        return bool(_web_scheme(p))
+    names = STEP_ALIASES.get(on, (on,))
+    return (p["service"] or "").lower() in names or PORT_FALLBACK.get(p["port"]) in names
+
+def own_step_text(s, h, p):
+    """An own step with the host filled in: {t} the IP, {name} the hostname (or the IP),
+    {p} the port, {url} scheme://IP:port. {{jwt}} and the like stay for 'shot' to fill."""
+    url = f"{_web_scheme(p) or 'http'}://{h['ip']}:{p['port']}"
+    return (s["cmd"].replace("{url}", url).replace("{name}", h.get("name") or h["ip"])
+            .replace("{p}", str(p["port"])).replace("{t}", h["ip"]))
+
+def _own_steps_for(st, h):
+    """The own steps of a project, filled in for one host: {text: step}."""
+    own = (st or {}).get("steps") or []
+    return {own_step_text(s, h, p): s for p in h["ports"] for s in own if _own_step_on(s["on"], p)}
+
+def _host_steps(h, st=None):
+    """[(port, service, [step, ...])] for a host's open ports: the playbook's steps, then
+    your own for that port or service (with st)."""
+    out, own = [], (st or {}).get("steps") or []
     for p in sorted(h["ports"], key=lambda p: p["port"]):
         port, svc = p["port"], p["service"] or "unknown"
         scheme = _web_scheme(p)
@@ -5455,6 +6771,7 @@ def _host_steps(h):
         else:
             key = svc if svc in PLAYBOOK else PORT_FALLBACK.get(port, svc)
             steps = [s.format(t=h["ip"], p=port, h=h["ip"]) for s in PLAYBOOK.get(key, [])]
+        steps += [own_step_text(s, h, p) for s in own if _own_step_on(s["on"], p)]
         out.append((port, svc, steps))
     return out
 
@@ -5584,7 +6901,7 @@ def _step_done(st, host, step, legacy="", cmds=None):
 
 def enum_steps(st, h, legacy=""):
     items, cmds = [], _host_cmds(st, h["ip"])
-    for port, svc, steps in _host_steps(h):
+    for port, svc, steps in _host_steps(h, st):
         for s in steps:
             items.append((f"{port}/{svc}: {s}", _step_done(st, h["ip"], s, legacy, cmds)))
     return items
@@ -5733,7 +7050,7 @@ def _next_up(d, st, h=None):
     todo_cov = [step for _, _, step, done, _ in cov if not done]
     if not h["ports"] or (cov and not cov[0][3]):        # no ports yet, or no full TCP scan yet
         return todo_cov[0] if todo_cov else None
-    for _, _, steps in _host_steps(h):
+    for _, _, steps in _host_steps(h, st):
         for s in steps:
             if not s.startswith("check") and not _step_done(st, h["ip"], s, legacy, cmds):
                 return s
@@ -5752,7 +7069,8 @@ def next_plan(d, st, h):
     steps, untouched, manual = [], [], []
     for cid, title, step, done, ids in coverage(st, h, cmds):
         steps.append({"source": "coverage", "id": cid, "title": title, "step": step, "done": done, "by": ids})
-    for port, svc, ss in _host_steps(h):
+    mine = _own_steps_for(st, h)
+    for port, svc, ss in _host_steps(h, st):
         if not ss:
             manual.append(f"{port}/{svc}")
             continue
@@ -5761,8 +7079,10 @@ def next_plan(d, st, h):
             hits = _step_hits(st, h["ip"], s, cmds)
             done = bool(hits) or _step_done(st, h["ip"], s, legacy, cmds)
             todo += not done
-            steps.append({"source": "playbook", "port": port, "service": svc, "step": s, "done": done,
-                          "by": [c["id"] for c in hits]})
+            steps.append({"source": "own" if s in mine else "playbook", "port": port, "service": svc,
+                          "step": s, "done": done, "by": [c["id"] for c in hits]})
+            if s in mine:                                   # yours: its id and what it is for
+                steps[-1].update(own=f"S{mine[s]['id']}", why=mine[s].get("why", ""))
         if todo == len(ss):
             untouched.append(f"{port}/{svc}")
     keys = _host_keys(st, h["ip"])[1]
@@ -5848,7 +7168,7 @@ def _next_record(d, st, h, n, keys, running=()):
     still missing. What you did, not what pentrail would run."""
     cmds = _host_cmds(st, h["ip"])
     playbook_ids = {}
-    for port, _, steps in _host_steps(h):
+    for port, _, steps in _host_steps(h, st):
         playbook_ids[port] = {c["id"] for s in steps for c in _step_hits(st, h["ip"], s, cmds)}
     by_port, scans, other = {p["port"]: [] for p in h["ports"]}, [], []
     for c in cmds:
@@ -5904,7 +7224,8 @@ def _next_steps(d, st, h, n, running=()):
     def state_of(s):
         hits = _step_hits(st, h["ip"], s, cmds)
         return bool(hits) or _step_done(st, h["ip"], s, legacy, cmds), [c["id"] for c in hits]
-    plan = [(p, svc, [(s, *state_of(s)) for s in steps]) for p, (_, svc, steps) in zip(ports, _host_steps(h))]
+    plan = [(p, svc, [(s, *state_of(s)) for s in steps]) for p, (_, svc, steps) in zip(ports, _host_steps(h, st))]
+    mine = _own_steps_for(st, h)
     cov = coverage(st, h, cmds)
     total = sum(len(steps) for _, _, steps in plan) + len(cov)
     done = sum(dn for _, _, steps in plan for _, dn, _ in steps) + sum(1 for x in cov if x[3])
@@ -5929,7 +7250,7 @@ def _next_steps(d, st, h, n, running=()):
             print(f"{'':<11}{DIM}no standard playbook: enumerate it by hand{N}")
             continue
         for s, dn, ids in sorted(steps, key=lambda x: x[1]):
-            print(step_line(s, dn, ids))
+            print(step_line(s, dn, ids) + (f"  {DIM}your step S{mine[s]['id']}{N}" if s in mine else ""))
         if not any(dn for _, dn, _ in steps):
             untouched.append(f"{p['port']}/{svc}")
     print(f"\n  {BOLD}Coverage{N}  {DIM}what the per-port steps cannot see{N}")
@@ -5945,6 +7266,578 @@ def _next_steps(d, st, h, n, running=()):
         print(f"{DIM}Every service has been started on. Stuck? A full port scan, vhosts and UDP, "
               f"then 'pentrail vectors' and your notes.{N}")
 
+# ----------------------------------------------------------------------------- rounds and your own steps
+# A round is the harness without an AI: the steps of 'next' not done yet, each checked
+# against the PeTe rules and run one by one through 'pentrail shot' after one go from you.
+# allow (or no rule) runs, ask asks you per step, deny never runs; interactive tools,
+# placeholders and missing files or tools are left for you. The rules hold for whatever
+# runs without you typing it, so a round may do no more than PeTe may.
+ROUND_COLOUR = {"run": "G", "ask": "Y", "hand": "DIM", "never": "R", "skip": "DIM"}
+
+def _held_rate(cmd, rate):
+    """A scan with its packet rate held at max_scan_rate (nmap --min-rate/--max-rate,
+    masscan --rate/--max-rate); anything else as it is."""
+    if not str(rate).isdigit() or prog_of(cmd) not in ("nmap", "masscan"):
+        return cmd
+    top = int(rate)
+    return re.sub(r"(--(?:min-rate|max-rate|rate)[ =])(\d+)",
+                  lambda m: m.group(1) + str(min(int(m.group(2)), top)), cmd)
+
+def _round_kind(d, text, rules):
+    """(kind, why, [argv per command], line) for one step: never (a deny rule), hand (an
+    interactive tool, a <placeholder>, a list file or tool that is not there), ask (an
+    ask rule), else run. A '  # hint' is dropped; 'a && b' is two commands."""
+    body = re.split(r"\s+#\s", text, maxsplit=1)[0].strip()
+    parts = [x.strip() for x in re.split(r"\s+&&\s+", body) if x.strip()]
+    rate, notes = rules.get("max_scan_rate", ""), []
+    for i, part in enumerate(parts):
+        held = _held_rate(part, rate)
+        if held != part:
+            parts[i] = held
+            notes.append(f"rate held at {rate} (max_scan_rate)")
+    line = " && ".join(parts)
+    found = [pete_rule_for(part, rules) for part in parts]
+    deny = [r for r, v in found if v == "deny"]
+    if deny:
+        return "never", f"{deny[0]}: deny", [], line
+    cmds = []
+    for part in parts:
+        try:
+            words = ["sh", "-c", part] if _SHELL_SYNTAX.search(part) else shlex.split(part)
+        except ValueError:
+            return "hand", "its quotes do not close", [], line
+        cmds.append(words)
+    hole = re.search(r"<[A-Za-z][\w .-]*>", line)
+    if hole:
+        return "hand", f"fill in {hole.group(0)}", cmds, line
+    for part, words in zip(parts, cmds):
+        prog = prog_of(part)
+        if prog in INTERACTIVE:
+            return "hand", "interactive", cmds, line
+        if prog and not shutil.which(prog):
+            return "hand", f"{prog} is not installed", cmds, line
+        lists = [w for w in words if re.fullmatch(r"[\w.-]+\.(?:txt|lst)", w) and not (Path(d) / w).exists()]
+        if lists:
+            return "hand", f"needs {lists[0]}", cmds, line
+    ask = [r for r, v in found if v == "ask"]
+    if ask:
+        return "ask", "; ".join([f"{ask[0]}: ask"] + notes), cmds, line
+    return "run", "; ".join(notes), cmds, line
+
+def round_steps(d, st, h, rules=None):
+    """The steps a round would take on a host: every step of 'next' not done yet, with
+    its kind (run, ask, hand, never), why, the commands it runs and the reason it gets."""
+    rules = dict(RULE_DEFAULTS, **(pete_rules(d) or {})) if rules is None else rules
+    out = []
+    for s in next_plan(d, st, h)["steps"]:
+        if s["done"]:
+            continue
+        if s["source"] == "coverage":
+            title, reason = COVERAGE_SHORT.get(s["id"], s["title"]), s["title"]
+        else:
+            title = f"{s['port']} {s['service']}" + (f" {s['own']}" if s.get("own") else "")
+            reason = s.get("why") or f"standard step for {s['service']} on {s['port']}"
+        kind, why, cmds, line = _round_kind(d, s["step"], rules)
+        out.append({"n": len(out) + 1, "title": title, "kind": kind, "why": why, "cmds": cmds,
+                    "line": line, "reason": reason})
+    return out
+
+def _round_print(h, n, steps):
+    dot = f" {DIM}{SYM['dot']}{N} "
+    print(f"{BOLD}{h['ip']}{N}{dot}round {n}{dot}{len(steps)} step(s) not done yet, checked against the PeTe rules")
+    w = max(len(s["title"]) for s in steps)
+    for s in steps:
+        col = globals()[ROUND_COLOUR[s["kind"]]]
+        print(f"  {s['n']:>2}  {col}{s['kind']:<5}{N}  {s['title']:<{w}}  {s['line']}"
+              + (f"  {DIM}{s['why']}{N}" if s["why"] else ""))
+    count = {k: sum(1 for s in steps if s["kind"] == k) for k in ROUND_COLOUR}
+    print(f"{DIM}run {count['run']} after your go {SYM['dot']} ask {count['ask']}, one at a time "
+          f"{SYM['dot']} hand {count['hand']}, yours to run {SYM['dot']} never {count['never']}{N}")
+
+def add_note(st, text, host="", by=None):
+    """A note into the state (the caller saves it). Returns its number, never reused."""
+    nid = max([n["id"] for n in st["notes"]] + [st.get("note_seq", 0)]) + 1
+    st["note_seq"] = nid
+    st["notes"].append({"id": nid, "text": text, "host": host, "phase": st.get("phase", "enum"),
+                        "ts": _now(), "by": by})
+    return nid
+
+def _round_run(d, h, n, steps, tty):
+    """Run a round's steps through 'pentrail shot', then record it: in state.json, as a
+    note on the host and in the logbook."""
+    base, env, start = shlex.split(_hook_bin()), dict(os.environ, PENTRAIL_PROJECT=str(d)), _now()
+    log_event("round", f"round {n} on {h['ip']}: started by you, "
+              + ", ".join(f"{k} {sum(1 for s in steps if s['kind'] == k)}" for k in ("run", "ask", "hand", "never")), d)
+    outcome, stopped = {}, False
+    try:
+        for s in steps:
+            if s["kind"] not in ("run", "ask"):
+                continue
+            if s["kind"] == "ask":
+                if not tty:
+                    outcome[s["n"]] = "waits for you"
+                    continue
+                if not confirm(f"{s['n']}. {s['line']}  ({s['why']}). Run it?"):
+                    outcome[s["n"]] = "declined"
+                    continue
+            print(f"\n{C}{s['n']:>2}{N}  {BOLD}{s['title']}{N}  {DIM}{s['line']}{N}")
+            for words in s["cmds"]:
+                label = re.sub(r"[^A-Za-z0-9._-]", "-", f"round{n}-{prog_of(' '.join(words)) or 'step'}")[:40]
+                rc = subprocess.run(base + ["shot", "-q", "-l", label, "--why", f"round {n}: {s['reason']}"[:200],
+                                            "--", *words], cwd=str(d), env=env).returncode
+                if rc:
+                    outcome[s["n"]] = "blocked by the scope guard" if rc == 3 else f"exit {rc}"
+                    break
+            outcome.setdefault(s["n"], "ran")
+    except KeyboardInterrupt:
+        stopped = True
+        print()
+        warn(f"Round {n} stopped. What ran is recorded.")
+    for s in steps:
+        outcome.setdefault(s["n"], {"hand": "by hand", "never": "never here", "skip": "left out"}.get(s["kind"], "not reached"))
+    with locked(d):
+        st = load_state(d)
+        ids = [c["id"] for c in st["commands"]
+               if c.get("ts", "") >= start and (c.get("why") or "").startswith(f"round {n}: ")]
+        st.setdefault("rounds", []).append({
+            "n": n, "host": h["ip"], "ts": start, "by": "", "ids": ids, "stopped": stopped,
+            "steps": [{"n": s["n"], "title": s["title"], "line": s["line"], "kind": s["kind"],
+                       "outcome": outcome[s["n"]]} for s in steps]})
+        groups = {}
+        for s in steps:
+            groups.setdefault(outcome[s["n"]], []).append(s["title"])
+        text = f"Round {n} (pentrail round): " + "; ".join(f"{k}: {', '.join(v)}" for k, v in groups.items())
+        if ids:
+            text += f". Commands #{', #'.join(map(str, ids))}. Again: pentrail runbook --ids {','.join(map(str, ids))}"
+        add_note(st, text, h["ip"] if _find_host(st, h["ip"]) else "")
+        save_state(d, st)
+    log_event("round", f"round {n} on {h['ip']}: {len(ids)} command(s) recorded"
+              + (f" (#{', #'.join(map(str, ids))})" if ids else "") + (", stopped" if stopped else ""), d)
+    print()
+    ok(f"Round {n} on {h['ip']}: {sum(1 for v in outcome.values() if v == 'ran')} step(s) ran, "
+       f"{len(ids)} command(s) recorded" + (f" (#{', #'.join(map(str, ids))})" if ids else ""))
+    for k, v in groups.items():
+        if k != "ran":
+            print(f"  {DIM}{k:<26}{N} {', '.join(v)}")
+    if ids:
+        print(f"  {DIM}{'again':<26}{N} pentrail runbook --ids {','.join(map(str, ids))}")
+
+def cmd_round(args):
+    """A round without AI: the steps of 'next' not done yet, checked against the PeTe
+    rules, run through 'pentrail shot' on your go. No lock here: each shot takes it."""
+    d = require_engagement()
+    st = load_state(d)
+    target = args.host or st.get("target") or current_target()
+    if not target:
+        die("No active box: pentrail round <host>, or set one with pentrail target <host>")
+    h = _find_host(st, target)
+    if not h:
+        if args.host:
+            die(f"Unknown host {args.host} (see 'pentrail hosts')")
+        h = host_entry(target)                      # known only as the target: the scans to start with
+    try:
+        skip = {int(x.strip().lstrip("#")) for x in (args.skip or "").split(",") if x.strip()}
+    except ValueError:
+        die("--skip takes step numbers: --skip 3,5")
+    n = 1 + sum(1 for r in st.get("rounds", []) if r.get("host") == h["ip"])
+    steps = round_steps(d, st, h)
+    if not steps:
+        info(f"Nothing left for a round on {h['ip']}: every step of 'pentrail next --steps' is done.")
+        return
+    for s in steps:
+        if s["n"] in skip:
+            s["kind"], s["why"] = "skip", "you left it out"
+    _round_print(h, n, steps)
+    by, tty = actor(), sys.stdin.isatty() and sys.stdout.isatty()
+    if not any(s["kind"] in ("run", "ask") for s in steps):
+        return
+    if by and (args.go or tty):
+        log_event("scope", f"blocked: pentrail round  [a round runs on the tester's go, as {by}]", d, by)
+        err(f"BLOCKED: a round runs steps on the tester's go, and this runs as {by}. "
+            "PeTe runs its rounds itself, one shot per step.")
+        sys.exit(3)
+    if not args.go:
+        if not tty:
+            print(f"{DIM}pentrail round{' ' + args.host if args.host else ''} --go runs it.{N}")
+            return
+        if not confirm(f"Run round {n} now?"):
+            return
+    _round_run(d, h, n, steps, tty)
+
+@with_lock
+def cmd_step(args):
+    """Your own steps in this project: list them, add one for a port or service, remove one."""
+    d = require_engagement()
+    st = load_state(d)
+    act, rest = (args.action or "list").lower(), list(args.rest or [])
+    steps = st.setdefault("steps", [])
+    if act in ("list", "ls"):
+        if not steps:
+            info("No steps of your own in this project yet.")
+            print(f"{DIM}{STEP_USAGE}{N}")
+            return
+        print(f"{BOLD}Your steps{N} {DIM}{SYM['dot']} {d.name} {SYM['dot']} in next --steps, PeTe's plan and pentrail round{N}")
+        for s in steps:
+            print(f"  {B}S{s['id']}{N}  {s['on']:<12} {s['cmd']}" + (f"  {DIM}{s['why']}{N}" if s.get("why") else ""))
+        return
+    if act not in ("add", "rm", "remove", "del"):
+        die(STEP_USAGE)
+    by = actor()
+    if by:
+        log_event("scope", f"blocked: pentrail step {act}  [your steps are yours, as {by}]", d, by)
+        err(f"BLOCKED: the steps in a project are the tester's to add or remove, and this runs as {by}.")
+        sys.exit(3)
+    if act == "add":
+        why = ""
+        if "--why" in rest:
+            i = rest.index("--why")
+            why, rest = " ".join(rest[i + 1:i + 2]), rest[:i] + rest[i + 2:]
+        if len(rest) < 2:
+            die(STEP_USAGE)
+        on, cmd = rest[0].lower(), " ".join(rest[1:]).strip()
+        if not (on.isdigit() and 0 < int(on) < 65536) and not re.fullmatch(r"[a-z][a-z0-9._-]{0,30}", on):
+            die(f"{rest[0]!r} is not a port or a service name (ssh, http, smb, microsoft-ds, web, ...)")
+        if not re.search(r"\{(?:t|url|name)\}", cmd):
+            die("A step needs the host in it: {t} (the IP), {name} (its hostname, else the IP) or {url} "
+                "(scheme://IP:port); {p} is the port.")
+        cmd, hidden = redact_text(cmd)
+        if hidden:
+            warn("A secret of yours was in it and is masked; use {{jwt}} or {{cookie}} for a token.")
+        sid = max([s["id"] for s in steps] + [st.get("step_seq", 0)]) + 1
+        st["step_seq"] = sid
+        steps.append({"id": sid, "on": on, "cmd": cmd, "why": clean_why(why), "ts": _now()})
+        save_state(d, st)
+        log_event("step", f"S{sid} on {on}: {cmd}", d)
+        ok(f"Step S{sid} on {on}: {cmd}")
+        print(f"    {DIM}for every host with {on} open: next --steps, PeTe's plan and pentrail round{N}")
+        return
+    sid = (rest[0] if len(rest) == 1 else "").upper().lstrip("S")
+    hit = [s for s in steps if sid.isdigit() and s["id"] == int(sid)]
+    if not hit:
+        die(f"No step {rest[0] if rest else ''} here (pentrail step lists them)" if rest else STEP_USAGE)
+    steps.remove(hit[0])
+    save_state(d, st)
+    log_event("step", f"S{sid} removed: {hit[0]['cmd']}", d)
+    ok(f"Step S{sid} removed. What it ran stays in the record.")
+
+# ----------------------------------------------------------------------------- repo: scan a local repo, report improvements
+# Read-only, static analysis of a local repo or folder you own. It never runs the
+# code; it reads the files, counts them, finds dependency manifests, TODO/FIXME
+# markers and lines that look like secrets (the value is masked, never stored),
+# and writes a Markdown code-review report with concrete improvements. PeTe can
+# then expand those into patches. The report masks secrets and goes through
+# redact_text, so nothing an assistant reads afterwards holds a credential.
+REPO_SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
+                  "env", "dist", "build", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+                  ".idea", ".vscode", ".tox", "target", "vendor", ".next", ".nuxt", ".cache",
+                  "site-packages", ".gradle", "Pods", ".terraform", "coverage", ".parcel-cache"}
+REPO_LANGS = {
+    ".py": "Python", ".pyi": "Python", ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
+    ".jsx": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript", ".go": "Go", ".rs": "Rust",
+    ".java": "Java", ".kt": "Kotlin", ".rb": "Ruby", ".php": "PHP", ".c": "C", ".h": "C/C++ header",
+    ".cc": "C++", ".cpp": "C++", ".cs": "C#", ".swift": "Swift", ".scala": "Scala", ".sh": "Shell",
+    ".bash": "Shell", ".zsh": "Shell", ".ps1": "PowerShell", ".sql": "SQL", ".html": "HTML",
+    ".css": "CSS", ".scss": "CSS", ".vue": "Vue", ".svelte": "Svelte", ".lua": "Lua", ".r": "R",
+    ".dart": "Dart", ".ex": "Elixir", ".exs": "Elixir", ".clj": "Clojure", ".yml": "YAML",
+    ".yaml": "YAML", ".toml": "TOML",
+}
+REPO_MANIFESTS = {
+    "requirements.txt": "Python (pip)", "pyproject.toml": "Python", "setup.py": "Python",
+    "Pipfile": "Python (pipenv)", "poetry.lock": "Python (poetry)", "package.json": "Node.js",
+    "yarn.lock": "Node.js (yarn)", "pnpm-lock.yaml": "Node.js (pnpm)", "go.mod": "Go",
+    "Cargo.toml": "Rust", "Gemfile": "Ruby", "composer.json": "PHP", "pom.xml": "Java (Maven)",
+    "build.gradle": "Java/Kotlin (Gradle)", "Dockerfile": "Docker", "docker-compose.yml": "Docker Compose",
+}
+_REPO_MARKER = re.compile(r"\b(TODO|FIXME|XXX|HACK|BUG)\b")
+_REPO_SECRET = [
+    ("AWS access key id", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b")),
+    ("Hard-coded secret", re.compile(r"(?i)\b(?:api[_-]?key|secret|token|passwd|password)\b\s*[:=]\s*['\"][^'\"]{8,}['\"]")),
+]
+REPO_LONG_FILE = 800
+REPO_MAX_FILE_BYTES = 2_000_000
+
+def _repo_mask(s):
+    """Enough to find it in the file, never the secret itself."""
+    s = s.strip().strip("'\"")
+    return (s[:3] + "…" + f"[{len(s)} chars]") if len(s) > 6 else "…"
+
+def _repo_within(path, parent):
+    try:
+        Path(path).resolve().relative_to(Path(parent).resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+def _repo_git(root):
+    out = {}
+    try:
+        for key, cmd in (("branch", ["rev-parse", "--abbrev-ref", "HEAD"]),
+                         ("commit", ["log", "-1", "--format=%h %s"]),
+                         ("dirty", ["status", "--porcelain"])):
+            r = subprocess.run(["git", "-C", str(root)] + cmd,
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                out[key] = r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if "dirty" in out:
+        n = len([x for x in out["dirty"].splitlines() if x.strip()])
+        out["dirty"] = "clean" if not n else f"{n} uncommitted change(s)"
+    return out
+
+def _repo_note_file(fn, low, rel, has, manifests):
+    """Set the project-health flags and record a dependency manifest from a filename."""
+    if low.startswith("readme"):
+        has["readme"] = True
+    if low.startswith(("license", "licence")) or low == "copying":
+        has["license"] = True
+    if fn == ".gitignore":
+        has["gitignore"] = True
+    if low.startswith("dockerfile"):
+        has["docker"] = True
+    if "test" in low or low.endswith(("_test.go", ".spec.ts", ".spec.js", ".test.js", ".test.ts")):
+        has["tests"] = True
+    if fn in REPO_MANIFESTS:
+        manifests.append((rel, REPO_MANIFESTS[fn]))
+
+def _repo_text_lines(fp):
+    """The lines of a readable text file, or None for a symlink, non-file, oversized or
+    binary path - so the caller never reads a target's bytes as code."""
+    try:
+        if fp.is_symlink() or not fp.is_file() or fp.stat().st_size > REPO_MAX_FILE_BYTES:
+            return None
+        raw = fp.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw[:4096]:
+        return None
+    return raw.decode("utf-8", "replace").splitlines()
+
+def _repo_sniff_line(rel, i, ln, markers, secrets):
+    """Record a TODO/FIXME marker and a secret-looking token on one line (value masked). A
+    marker on a line that also holds a secret is kept with the secret masked."""
+    hit = next(((kind, sm) for kind, pat in _REPO_SECRET for sm in [pat.search(ln)] if sm), None)
+    if len(markers) < 200:
+        m = _REPO_MARKER.search(ln)
+        if m:
+            text = ln.replace(hit[1].group(0), _repo_mask(hit[1].group(0))) if hit else ln
+            markers.append((f"{rel}:{i}", m.group(1), text.strip()[:120]))
+    if len(secrets) < 100 and hit:
+        secrets.append((f"{rel}:{i}", hit[0], _repo_mask(hit[1].group(0))))
+
+def _repo_scan(root):
+    """Walk a local folder (standard library only). Returns a facts dict:
+    inventory, manifests, markers, masked secrets, long files and what is missing."""
+    root = Path(root)
+    langs, total_files, total_loc = {}, 0, 0
+    biggest, markers, secrets, long_files, manifests = [], [], [], [], []
+    has = {"readme": False, "license": False, "tests": False, "ci": False,
+           "docker": False, "gitignore": False}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [x for x in dirnames if x not in REPO_SKIP_DIRS]
+        if "state.json" in filenames and "0-scope" in dirnames:     # a pentrail project: never its secret store
+            dirnames[:] = [x for x in dirnames if x not in ("loot", ".browser")]
+            filenames = [f for f in filenames if f != "state.json"]
+        rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/").lower()
+        if "test" in rel_dir or "spec" in rel_dir:
+            has["tests"] = True
+        if rel_dir.endswith(".github/workflows") or "/.github/workflows" in "/" + rel_dir:
+            has["ci"] = True
+        for fn in filenames:
+            fp = Path(dirpath) / fn
+            rel = os.path.relpath(fp, root).replace(os.sep, "/")
+            _repo_note_file(fn, fn.lower(), rel, has, manifests)
+            lines = _repo_text_lines(fp)
+            if lines is None:
+                continue
+            lang = REPO_LANGS.get(fp.suffix.lower())
+            if lang:
+                total_files += 1
+                total_loc += len(lines)
+                e = langs.setdefault(lang, [0, 0])
+                e[0] += 1
+                e[1] += len(lines)
+                biggest.append((len(lines), rel))
+                if len(lines) >= REPO_LONG_FILE:
+                    long_files.append((len(lines), rel))
+            for i, ln in enumerate(lines, 1):
+                _repo_sniff_line(rel, i, ln, markers, secrets)
+    biggest.sort(reverse=True)
+    long_files.sort(reverse=True)
+    return {"root": str(root), "total_files": total_files, "total_loc": total_loc,
+            "langs": langs, "biggest": biggest[:10], "markers": markers, "secrets": secrets,
+            "long_files": long_files[:15], "manifests": manifests, "has": has,
+            "git": _repo_git(root)}
+
+def _repo_improvements(scan):
+    """Heuristic improvements from the facts; PeTe turns the real ones into patches."""
+    out, h = [], scan["has"]
+    if scan["secrets"]:
+        out.append(("High", "Remove secrets from the source",
+                    f"{len(scan['secrets'])} line(s) look like a key, token or password. Rotate "
+                    "them, move them to environment variables or a secret manager, and git-ignore the files."))
+    if not h["tests"]:
+        out.append(("High", "Add automated tests", "No test files or test folder found. Start with the critical paths."))
+    if not h["readme"]:
+        out.append(("Medium", "Add a README", "No README found. Say what it is, how to run it and how to contribute."))
+    if not h["license"]:
+        out.append(("Medium", "Add a LICENSE", "No license file; without one the code is 'all rights reserved' by default."))
+    if scan["long_files"]:
+        top = scan["long_files"][0]
+        out.append(("Medium", "Split very large files",
+                    f"{len(scan['long_files'])} file(s) over {REPO_LONG_FILE} lines, largest "
+                    f"{top[1]} ({top[0]} lines). Break them into focused modules."))
+    if not h["gitignore"]:
+        out.append(("Low", "Add a .gitignore", "No .gitignore; build output and secrets can end up committed."))
+    if not h["ci"]:
+        out.append(("Low", "Add CI", "No .github/workflows found. Run tests and linters on every push."))
+    if scan["markers"]:
+        out.append(("Low", "Triage TODO/FIXME markers",
+                    f"{len(scan['markers'])} marker(s) in the code. Turn the real ones into tracked issues."))
+    order = {"High": 0, "Medium": 1, "Low": 2}
+    out.sort(key=lambda x: order.get(x[0], 3))
+    return out
+
+def _repo_report_md(name, scan):
+    def yn(b):
+        return "yes" if b else "**no**"
+    L = [f"# Code review - {name}", "",
+         f"_Scanned {scan['root']} on {datetime.now():%Y-%m-%d %H:%M}. Static and read-only; "
+         "the facts come from the files, the improvements are suggestions to confirm._", ""]
+    g = scan["git"]
+    if g:
+        L += [f"**Git**: {g.get('branch', '?')} @ {g.get('commit', '?')} - {g.get('dirty', '?')}", ""]
+    h = scan["has"]
+    L += ["## Overview", "",
+          f"- {scan['total_files']} source files, {scan['total_loc']} lines of code",
+          f"- README {yn(h['readme'])} · LICENSE {yn(h['license'])} · tests {yn(h['tests'])} "
+          f"· CI {yn(h['ci'])} · .gitignore {yn(h['gitignore'])}", ""]
+    if scan["langs"]:
+        L += ["## Languages", "", "| Language | Files | Lines |", "|---|--:|--:|"]
+        for lang, fl in sorted(scan["langs"].items(), key=lambda x: -x[1][1]):
+            L.append(f"| {lang} | {fl[0]} | {fl[1]} |")
+        L.append("")
+    if scan["manifests"]:
+        L += ["## Dependencies / manifests", ""]
+        L += [f"- `{rel}` - {eco}" for rel, eco in scan["manifests"]]
+        L.append("")
+    imp = _repo_improvements(scan)
+    L += ["## Improvements", ""]
+    if not imp:
+        L.append("Nothing flagged by the heuristics. Ask PeTe for a deeper review.")
+    else:
+        L += [f"- **[{pr}] {title}** - {detail}" for pr, title, detail in imp]
+    L.append("")
+    if scan["secrets"]:
+        L += ["## Potential secrets  (values masked)", ""]
+        L += [f"- `{loc}` - {kind}: `{masked}`" for loc, kind, masked in scan["secrets"][:50]]
+        L.append("")
+    if scan["biggest"]:
+        L += ["## Largest files", ""]
+        L += [f"- `{rel}` - {loc} lines" for loc, rel in scan["biggest"]]
+        L.append("")
+    if scan["markers"]:
+        L += ["## TODO / FIXME markers", ""]
+        L += [f"- `{loc}` {kind}: {text}" for loc, kind, text in scan["markers"][:40]]
+        if len(scan["markers"]) > 40:
+            L.append(f"- … and {len(scan['markers']) - 40} more")
+        L.append("")
+    return "\n".join(L) + "\n"
+
+def _repo_list(d):
+    repos = load_state(d).get("repos", [])
+    if not repos:
+        info("No repos scanned in this project yet.")
+        print(f"{DIM}pentrail repo scan <path> [--name NAME]{N}")
+        return
+    print(f"{BOLD}Repos{N} {DIM}{SYM['dot']} {d.name}{N}")
+    for r in repos:
+        print(f"  {B}{r['name']}{N}  {DIM}{r['path']}{N}")
+        print(f"    {r.get('files', 0)} files, {r.get('loc', 0)} loc, "
+              f"{len(r.get('issues', []))} improvement(s)  {DIM}scanned {r.get('scanned', '?')}{N}")
+
+def _repo_report_path(d, want):
+    want = (want or "").strip()
+    hit = [r for r in load_state(d).get("repos", []) if not want or r["name"] == want]
+    if not hit:
+        die(f"No scanned repo {want!r} (pentrail repo list)" if want
+            else "No repos yet; pentrail repo scan <path>")
+    f = d / "repo" / (hit[-1]["name"] + ".md")
+    if not f.exists():
+        die(f"Report missing; re-run pentrail repo scan {hit[-1]['path']}")
+    print(str(f))
+
+def _repo_resolve_target(d, args):
+    """The folder to scan and the report name, or die/exit 3: refuses a non-folder, the
+    project's secret store, and a name with odd characters."""
+    if not args.path:
+        die("Usage: pentrail repo scan <path> [--name NAME]")
+    root = Path(os.path.expanduser(args.path)).resolve()
+    if not root.is_dir():
+        die(f"Not a folder: {args.path}")
+    for store in (d / "loot", d / ".browser"):
+        if root == store.resolve() or _repo_within(root, store):
+            log_event("scope", f"blocked: repo scan of {root} (secret store)", d, actor())
+            err("BLOCKED: that path is the project's secret store (loot/ or .browser/); "
+                "pentrail will not copy credentials into a report.")
+            sys.exit(3)
+    name = args.name or root.name
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,60}", name):
+        die("--name takes letters, digits, dot, dash or underscore (1-60 chars)")
+    return root, name
+
+def _repo_record(d, name, root, scan, imp):
+    """Write the report and remember the repo in state; one scan per name."""
+    out = d / "repo"
+    out.mkdir(parents=True, exist_ok=True)
+    f = out / (name + ".md")
+    _atomic_write(f, mask_secrets(redact_text(_repo_report_md(name, scan))[0], load_state(d)))   # PeTe reads it
+    with locked(d):
+        st = load_state(d)
+        repos = st.setdefault("repos", [])
+        repos[:] = [r for r in repos if r["name"] != name]
+        repos.append({"name": name, "path": str(root), "added": _now(), "scanned": _now(),
+                      "files": scan["total_files"], "loc": scan["total_loc"],
+                      "langs": {k: v[0] for k, v in scan["langs"].items()},
+                      "issues": [f"[{p}] {t}" for p, t, _ in imp], "secrets": len(scan["secrets"])})
+        save_state(d, st)
+    return f
+
+def _repo_do_scan(d, args):
+    root, name = _repo_resolve_target(d, args)
+    info(f"Scanning {root} …")
+    scan = _repo_scan(root)
+    imp = _repo_improvements(scan)
+    f = _repo_record(d, name, root, scan, imp)
+    log_event("repo", f"scanned {name}: {scan['total_files']} files, {len(imp)} improvement(s)"
+              + (f", {len(scan['secrets'])} possible secret(s)" if scan["secrets"] else ""), d)
+    ok(f"Scanned {name}: {scan['total_files']} files, {scan['total_loc']} loc")
+    if scan["secrets"]:
+        warn(f"{len(scan['secrets'])} line(s) look like secrets - see the report (values masked).")
+    for p, t, _ in imp[:6]:
+        col = Y if p == "High" else (C if p == "Medium" else DIM)
+        print(f"  {col}[{p}]{N} {t}")
+    print(f"{DIM}Report: {f}{N}")
+
+def cmd_repo(args):
+    """Scan a local repo or folder and write a code-review report with improvements.
+    Static and read-only: it reads your files, never runs them. Spotted secrets are
+    masked. repo scan <path> [--name NAME] | repo list | repo report [name]."""
+    d = require_engagement()
+    act = (args.action or "list").lower()
+    if act in ("list", "ls"):
+        _repo_list(d)
+    elif act == "report":
+        _repo_report_path(d, args.path)
+    elif act == "scan":
+        _repo_do_scan(d, args)
+    else:
+        die("Usage: pentrail repo scan <path> [--name NAME]  |  repo list  |  repo report [name]")
+
 # ----------------------------------------------------------------------------- trace: what ran, by whom
 # What every command did, for you and for an AI assistant working next to you:
 # 'seen' answers "was this already run against that host?", 'trace' lists what ran
@@ -5959,6 +7852,17 @@ def _running_file(d):
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+def _exit_on_sigterm():
+    """'pentrail panic' sends SIGTERM to the shots and browser sessions in flight. Python's
+    default is to die on the spot, which leaves the tool they started running as an orphan.
+    As SystemExit instead, 'finally' blocks run: subprocess.run kills the child it waits on,
+    the browser closes its Firefox, and the running list is cleaned up."""
+    import signal
+    try:
+        signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+    except (ValueError, OSError):        # not the main thread: keep the default
+        pass
 
 def _running_mark(d, entry):
     """Put this process's shot on the project's list of running commands, or take it
@@ -6055,14 +7959,16 @@ def mask_secrets(text, st=None, prog=""):
     return text
 
 def cmd_source(c):
-    """Where a recorded command comes from: 'capture' (a recording), 'shot', or
-    'ingest' (a saved tool file)."""
+    """Where a recorded command comes from: 'capture' (a recording), 'shot', 'browser',
+    or 'ingest' (a saved tool file)."""
+    if c.get("prog") == "browser":
+        return "browser"
     f = "/" + (c.get("file") or "").replace("\\", "/")
     if "/scans/" in f:
         return "ingest"
     if f.endswith(".log"):
         return "capture"
-    if "/evidence/" in f and f.endswith((".txt", ".png")):
+    if "/evidence/" in f and f.endswith((".txt", ".png", ".svg")):
         return "shot"
     return "ingest"
 
@@ -6203,6 +8109,8 @@ def cmd_trace(args):
     st = load_state(d)
     by = getattr(args, "by", None)
     groups = trace_groups(st, args.host, args.tool, by)
+    if getattr(args, "sort", "old") == "new":                 # newest first within each host
+        groups = [(ip, name, list(reversed(cs))) for ip, name, cs in groups]
     running = [r for r in running_now(d) if _by_match(r, by)]
     if args.host:
         h, keys = _host_keys(st, args.host)
@@ -6236,6 +8144,332 @@ def cmd_trace(args):
         return
     print(f"{DIM}  #id  time  phase  who  source  exit  command  file      output: pentrail show <id>   "
           f"again: pentrail runbook{N}")
+
+# ----------------------------------------------------------------------------- graph: the record as a graph
+# The recorded facts already form a graph: a project holds hosts, a host exposes services and
+# web paths, commands run against hosts, leads point at findings, credentials authenticate to
+# hosts, and 'pivot' moves between them. 'pentrail graph' writes that out in a standard format
+# (JSON, GraphML or Cypher) so it opens in Neo4j, a BloodHound-style viewer or Gephi, without
+# pentrail depending on any database. The node/edge vocabulary follows the common knowledge-
+# graph convention (Host, Service, Finding, ...; HOSTS, EXPOSES, HAS_VULN, LEADS_TO, PIVOTS_TO)
+# so a graph-trained eye reads it. Read-only; secrets are masked, like trace and --json.
+GRAPH_NODE_KINDS = ("Project", "Host", "Service", "URL", "Entrypoint", "Finding", "Credential",
+                    "Command", "Technique", "Objective")
+GRAPH_EDGE_KINDS = ("CONTAINS", "EXPOSES", "HOSTS", "RUNS", "HAS_VULN", "LEADS_TO",
+                    "DERIVED_FROM", "AUTHENTICATES_TO", "PIVOTS_TO", "USES_TECHNIQUE", "TARGETS")
+
+def _g_cypher_str(v):
+    """v as a single-quoted Cypher string literal, dangerous characters escaped."""
+    return "'" + (str(v).replace("\\", "\\\\").replace("'", "\\'")
+                  .replace("\n", "\\n").replace("\r", "")) + "'"
+
+def _g_cypher_val(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    return _g_cypher_str(v)
+
+def _g_xml(v):
+    s = str(v)
+    for a, b in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ('"', "&quot;")):
+        s = s.replace(a, b)
+    return s
+
+def build_graph(d, st):
+    """(nodes, edges) from the record. Node: {id, kind, label, props}. Edge: {src, dst, kind}.
+    Secrets are masked; this only reads. The same graph the GUI 'Explore' web renders."""
+    nodes, edges, seen = [], [], set()
+    m = lambda v: mask_secrets(v, st) if isinstance(v, str) else v   # every label, prop and id is masked
+
+    def node(nid, knd, lbl, **props):
+        nid = m(nid)
+        if nid not in seen:
+            seen.add(nid)
+            nodes.append({"id": nid, "kind": knd, "label": m(lbl) or nid,
+                          "props": {k: m(v) for k, v in props.items() if v not in (None, "", [])}})
+        return nid
+
+    def edge(src, dst, kind):
+        src, dst = m(src), m(dst)
+        if src in seen and dst in seen:
+            edges.append({"src": src, "dst": dst, "kind": kind})
+
+    root = node("project", "Project", d.name, phase=st.get("phase", ""), target=st.get("target", ""))
+    for h in st.get("hosts", []):
+        hid = node("host:" + h["ip"], "Host", h["ip"], name=h.get("name", ""),
+                   os=h.get("os", ""), owned=bool(h.get("owned")))
+        edge(root, hid, "CONTAINS")
+        for p in h.get("ports", []):
+            proto = p.get("proto", "tcp")
+            sid = node("svc:%s:%s/%s" % (h["ip"], p["port"], proto), "Service",
+                       ("%s/%s %s" % (p["port"], proto, p.get("service", ""))).strip(),
+                       version=p.get("version", ""), state=p.get("state", ""))
+            edge(hid, sid, "EXPOSES")
+    for w in st.get("web", []):
+        if w.get("url"):
+            uid = node("url:" + w["url"], "URL", w["url"], status=w.get("status", ""))
+            edge("host:" + w["host"] if w.get("host") else root, uid, "HOSTS")
+    cmd_node = {}
+    for c in st.get("commands", []):
+        prog = c.get("prog") or (c.get("cmd") or "").split(" ")[0]
+        cid = node("cmd:%s" % c["id"], "Command", mask_secrets(prog, st, c.get("prog")) or ("#%s" % c["id"]),
+                   cmd=mask_secrets(c.get("cmd", ""), st, c.get("prog")), who=_who(c),
+                   why=mask_secrets(c.get("why", ""), st), rc=c.get("rc"), ts=c.get("ts", ""))
+        cmd_node[c["id"]] = cid
+        for ip in (c.get("hosts") or []):
+            edge(cid, "host:" + ip, "RUNS")
+        for t in (c.get("techniques") or []):
+            tnode = node("technique:" + t, "Technique", attack_label(t), tactic=attack_tactic(t))
+            edge(cid, tnode, "USES_TECHNIQUE")
+    for v in st.get("vectors", []):
+        vid = node("lead:%s" % v["id"], "Entrypoint", v.get("desc") or ("lead %s" % v["id"]),
+                   type=v.get("type", "misc"), status=v.get("status", ""))
+        if v.get("host"):
+            edge("host:" + v["host"], vid, "HAS_VULN")
+        if v.get("by") in cmd_node:
+            edge(vid, cmd_node[v["by"]], "DERIVED_FROM")
+    for x in list_findings(d):
+        fid = node("finding:" + x["id"], "Finding", "%s %s" % (x["id"], x["title"]),
+                   severity=x["sev"], status=x.get("status", ""), asset=x.get("asset", ""))
+        if x.get("asset"):
+            edge("host:" + x["asset"], fid, "HAS_VULN")
+        for v in st.get("vectors", []):
+            if (v.get("finding") or "").upper() == x["id"].upper():
+                edge("lead:%s" % v["id"], fid, "LEADS_TO")
+    for i, c in enumerate(_norm_creds(st), 1):          # older projects hold string-form creds
+        cid = node("cred:%d" % i, "Credential", mask_secrets(cred_str(c), st),
+                   kind=c.get("kind", ""), user=c.get("user", ""))
+        if c.get("host"):
+            edge(cid, "host:" + c["host"], "AUTHENTICATES_TO")
+    for o in st.get("objectives", []):
+        oid = node("objective:%d" % o["id"], "Objective", o.get("text") or ("O%d" % o["id"]),
+                   status=o.get("status", ""), blocker=o.get("blocker", ""), evidence=o.get("evidence", ""))
+        edge(root, oid, "CONTAINS")
+        if o.get("host"):
+            edge(oid, "host:" + o["host"], "TARGETS")
+    for line in _read(d / "logbook.md").splitlines():
+        pv = re.search(r"`pivot\s*`\s+(\S+)\s*->\s*(\S+)", line)   # log_event pads the kind: `pivot   `
+        if pv:
+            edge("host:" + pv.group(1), "host:" + pv.group(2), "PIVOTS_TO")
+    return nodes, edges
+
+def _graph_json(nodes, edges):
+    return json.dumps({"nodes": nodes, "edges": edges}, indent=2)
+
+def _graph_cypher(nodes, edges):
+    L = ["// pentrail graph export - load into Neo4j, e.g.  cypher-shell -u neo4j -p <pw> < graph.cypher", ""]
+    for n in nodes:
+        props = dict(n["props"], id=n["id"], label=n["label"])
+        body = ", ".join("%s: %s" % (k, _g_cypher_val(v)) for k, v in props.items())
+        L.append("MERGE (n:%s {id: %s}) SET n += {%s};" % (n["kind"], _g_cypher_str(n["id"]), body))
+    L.append("")
+    for e in edges:
+        L.append("MATCH (a {id: %s}), (b {id: %s}) MERGE (a)-[:%s]->(b);"
+                 % (_g_cypher_str(e["src"]), _g_cypher_str(e["dst"]), e["kind"]))
+    return "\n".join(L) + "\n"
+
+def _graph_graphml(nodes, edges):
+    L = ['<?xml version="1.0" encoding="UTF-8"?>',
+         '<graphml xmlns="http://graphml.graphdrawing.org/xmlns">',
+         '  <key id="kind" for="node" attr.name="kind" attr.type="string"/>',
+         '  <key id="label" for="node" attr.name="label" attr.type="string"/>',
+         '  <key id="ekind" for="edge" attr.name="kind" attr.type="string"/>',
+         '  <graph edgedefault="directed">']
+    for n in nodes:
+        L.append('    <node id="%s"><data key="kind">%s</data><data key="label">%s</data></node>'
+                 % (_g_xml(n["id"]), _g_xml(n["kind"]), _g_xml(n["label"])))
+    for i, e in enumerate(edges):
+        L.append('    <edge id="e%d" source="%s" target="%s"><data key="ekind">%s</data></edge>'
+                 % (i, _g_xml(e["src"]), _g_xml(e["dst"]), _g_xml(e["kind"])))
+    L += ['  </graph>', '</graphml>']
+    return "\n".join(L) + "\n"
+
+def _export_blocked(d, out, by):
+    """Why an export may not be written to out, or None. Never over the project's record, its
+    scope, PeTe's own settings or the secret store (state.json, logbook.md, CLAUDE.md, 0-scope/,
+    .claude/, loot/, .browser/ or another dot-file at the top), followed through links; and an
+    assistant writes only inside the project folder."""
+    root = os.path.realpath(str(d))
+    rel = os.path.relpath(os.path.realpath(str(out)), root).replace(os.sep, "/")
+    if rel == ".." or rel.startswith("../") or os.path.isabs(rel):
+        return "an assistant writes exports only inside the project folder" if by else None
+    top = rel.split("/")[0]
+    if rel in ("state.json", "logbook.md", "CLAUDE.md") or top in ("0-scope", "loot") or top.startswith("."):
+        return f"{rel} is part of the record, the scope, PeTe's settings or the secret store"
+    return None
+
+def cmd_graph(args):
+    """Export the recorded facts as a graph - a project's hosts, services, web paths, leads,
+    findings, credentials and the pivots between hosts - in JSON, GraphML or Cypher, so it
+    opens in Neo4j, a BloodHound-style viewer or Gephi. Read-only; credentials are masked."""
+    d = require_engagement()
+    st = load_state(d)
+    nodes, edges = build_graph(d, st)
+    fmt = (getattr(args, "format", None) or "json").lower()
+    text = {"json": _graph_json, "graphml": _graph_graphml, "cypher": _graph_cypher}[fmt](nodes, edges)
+    if args.output:
+        out = Path(os.path.expanduser(args.output))
+        by = actor()
+        why = _export_blocked(d, out, by)
+        if why:
+            log_event("scope", f"blocked: graph -o {out}  [{why}]", d, by)
+            if by:
+                err(f"BLOCKED: {why}, and this runs as {by}. Not written.")
+                sys.exit(3)
+            die(f"Not written: {why}. Choose another file.")
+        _atomic_write(out, text)
+        log_event("graph", "exported %d node(s), %d edge(s) as %s" % (len(nodes), len(edges), fmt), d)
+        ok("Graph: %d nodes, %d edges, %s -> %s" % (len(nodes), len(edges), fmt, out))
+    else:
+        print(text)
+
+def cmd_techniques(args):
+    """MITRE ATT&CK coverage: the techniques tagged on shots, grouped by tactic, with the
+    commands that exercised each. Read-only; tag a step with 'shot -T <id>'."""
+    d = require_engagement()
+    st = load_state(d)
+    cov = technique_coverage(st)
+    if getattr(args, "json", False):
+        out = [{"technique": t, "tactic": ta, "name": (_attack_info(t) or (None, ""))[1], "commands": ids}
+               for ta, techs in cov for t, ids in techs]
+        print(json.dumps(out, indent=2))
+        return
+    if not cov:
+        info("No ATT&CK techniques tagged yet. Tag a step: pentrail shot -T T1046 -- <cmd>")
+        return
+    total = sum(len(techs) for _, techs in cov)
+    print(f"{B}{total} ATT&CK technique(s) exercised{N}")
+    for ta, techs in cov:
+        print(f"\n{C}{ta}{N}")
+        for t, ids in techs:
+            info_ = _attack_info(t)
+            name = info_[1] if info_ else ""
+            print(f"  {t:<11} {name}  {DIM}{', '.join('#' + str(i) for i in ids)}{N}")
+
+# ----------------------------------------------------------------------------- gate: open a PeTe rule
+# 'pentrail gate <rule> <off|ask|allow>' sets a PeTe rule in scope.md's rules block, so the
+# tester can deliberately opt a project into gated work (exploitation, credentialed enum,
+# vuln scripts, a login browser, sudo). off = deny. Brute force, spraying, DoS, mitm and
+# cracking stay deny: the command refuses to raise them. It is the tester's switch - PeTe can
+# never run it (it is in _GUARD_CMDS and the settings.json deny list), so PeTe cannot widen
+# its own reach; once a gate is open PeTe still asks (or takes one 'go') per command, in scope,
+# through 'pentrail shot', and every step is recorded.
+
+GATE_RAISABLE = ("exploitation", "credentialed_enum", "vuln_scripts", "browser_login", "root_commands")
+GATE_REFUSED = ("brute_force", "password_spraying", "dos", "mitm", "cracking")
+GATE_VALUES = {"off": "deny", "ask": "ask", "allow": "allow"}
+
+def set_pete_rule(d, rule, value):
+    """Set a PeTe rule to value in scope.md's rules block, writing the default block first if
+    it is not there. The caller holds the project lock. Returns True when the rule changed."""
+    f = d / SCOPE_DOC
+    text = _read(f)
+    if not RULES_RE.search(text):
+        text = (text.rstrip() + "\n\n" if text.strip() else "") + RULES_BLOCK
+    changed = [False]
+    def repl(m):
+        new, n = re.subn(r"(?m)^(- %s:\s*)\S+" % re.escape(rule), r"\g<1>" + value, m.group(0))
+        if not n:                       # a block from an older pentrail lacks this rule: add its line
+            dflt = re.search(r"(?m)^- %s:\s*\S+.*$" % re.escape(rule), RULES_BLOCK)
+            if dflt:
+                line = re.sub(r"^(- %s:\s*)\S+" % re.escape(rule), r"\g<1>" + value, dflt.group(0))
+                new = new.replace("<!-- pentrail:end rules -->", line + "\n<!-- pentrail:end rules -->", 1)
+                n = 1
+        changed[0] = bool(n)
+        return new
+    text = RULES_RE.sub(repl, text, count=1)
+    if changed[0]:
+        f.write_text(text)
+    return changed[0]
+
+def cmd_gate(args):
+    """Open or close a PeTe rule gate (the tester's switch): pentrail gate <rule> <off|ask|allow>.
+    off means deny. Only the escalation rules can be raised; brute force, spraying, DoS, mitm and
+    cracking stay deny."""
+    d = require_engagement()
+    by = actor()
+    if by:                              # the hook stops PeTe first; this stops a script or a wrapped shot
+        log_event("scope", f"blocked: gate {args.rule} {args.value}  [the tester's switch, as {by}]", d, by)
+        err(f"BLOCKED: gate is the tester's switch, and this runs as {by}. PeTe never widens its own reach.")
+        sys.exit(3)
+    rule, choice = args.rule, args.value
+    val = GATE_VALUES.get(choice)
+    if val is None:
+        die("the value must be off, ask or allow (off = deny).")
+    if rule in GATE_REFUSED:
+        die(f"{rule} stays deny: PeTe never runs brute force, spraying, DoS, mitm or cracking, "
+            f"gate or no gate. A tester who really wants it edits {SCOPE_DOC} by hand.")
+    if rule not in GATE_RAISABLE:
+        die(f"unknown rule {rule!r}. Gateable rules: {', '.join(GATE_RAISABLE)}.")
+    with locked(d):
+        set_pete_rule(d, rule, val)
+    if (pete_rules(d) or {}).get(rule) != val:
+        die(f"could not set {rule} in {SCOPE_DOC}.")
+    log_event("gate", f"{rule} -> {val}", d)
+    ok(f"PeTe rule {rule} is now {val}  ({SCOPE_DOC})")
+    if val != "deny":
+        warn(f"PeTe may now propose {rule} steps; each one still takes your go and is recorded.")
+
+# ----------------------------------------------------------------------------- panic: the kill switch
+# 'pentrail panic' stops everything and locks the project down: it signals the pentrail
+# commands still in flight, brings the VPN down to cut the route to the lab, and sets a halt
+# flag. While halted, the scope gate blocks every target command (shot and capture) and the
+# guardrail denies every command and fetch PeTe makes - both fail closed - until the tester
+# runs 'pentrail panic --clear'. It is the tester's switch: PeTe can neither set nor clear it.
+@with_lock
+def cmd_panic(args):
+    """Kill switch: stop everything and lock pentrail down until you clear it. Signals the
+    commands in flight, brings the VPN down, and makes every target command and all of PeTe
+    fail closed. 'panic --clear' lifts the halt."""
+    import signal
+    d = require_engagement()
+    by = actor()
+    clear = getattr(args, "clear", False)
+    if by:                              # the hook stops PeTe first; this stops a script or a wrapped shot
+        log_event("scope", f"blocked: panic{' --clear' if clear else ''}  [the tester's switch, as {by}]", d, by)
+        err(f"BLOCKED: the kill switch is the tester's, and this runs as {by}. Tell the tester instead.")
+        sys.exit(3)
+    if clear:
+        with locked(d):
+            st = load_state(d)
+            if not st.get("halted"):
+                info("pentrail is not halted; nothing to clear.")
+                return
+            st["halted"] = None
+            save_state(d, st)
+        log_event("panic", "cleared: pentrail resumed", d)
+        ok("Halt cleared. Target commands and PeTe can run again.")
+        return
+    reason = " ".join(getattr(args, "reason", None) or []).strip()
+    # the halt goes on first: from here on the scope gate and the guardrail refuse everything,
+    # even if stopping the commands or the VPN below hangs at a sudo prompt or is interrupted
+    with locked(d):
+        st = load_state(d)
+        st["halted"] = {"at": _now(), "by": "you", "reason": reason}
+        save_state(d, st)
+    log_event("panic", "HALT" + (f": {reason}" if reason else ""), d)
+    stopped = []
+    for r in running_now(d):
+        pid = r.get("pid")
+        if pid and pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped.append(r.get("prog") or ("pid " + str(pid)))
+            except OSError:
+                pass
+    vpn_was = vpn_running()
+    if vpn_was:
+        try:
+            vpn_down()
+        except Exception:
+            warn("Could not bring the VPN down - do it yourself: pentrail down")
+    log_event("panic", f"stopped {len(stopped)} in-flight command(s)" + (", VPN down" if vpn_was else ""), d)
+    warn("PANIC - pentrail is halted.")
+    print("  stopped %d in-flight command(s)%s" % (len(stopped), (": " + ", ".join(stopped)) if stopped else ""))
+    print("  VPN brought down" if vpn_was else "  no pentrail VPN was up")
+    print(f"  {R}every target command and all of PeTe now refuse until you clear it{N}")
+    print(f"{DIM}  check any foreground tool has really stopped; resume with: pentrail panic --clear{N}")
 
 # A runbook: the recorded commands, oldest first, as a script that runs each again through
 # 'pentrail shot', so the scope guard (and for an assistant, the PeTe rules) checks it again
@@ -6274,7 +8508,7 @@ def runbook_text(d, st, cmds, title=""):
             skipped += 1
             continue
         why = mask_secrets(c.get("why", ""), st)
-        rule = rule_of(cmd)
+        rule = pete_rule_for(cmd)[0]
         head = (f"# {k}. #{c['id']}  {c['ts'][:16]}  {c.get('phase', '')}  by {_who(c)}  {cmd_source(c)}"
                 + ("" if c.get("rc") is None else f"  exit {c['rc']}") + (f"  [PeTe rule: {rule}]" if rule else ""))
         L.append(head)
@@ -6286,7 +8520,10 @@ def runbook_text(d, st, cmds, title=""):
         wrapped = len(w) == 3 and os.path.basename(w[0]) in ("sh", "bash", "zsh") and w[1] == "-c"
         run = (f"pentrail shot -q -l {label} --why {q(reason[:200])} -- "
                + (f"sh -c {q(cmd)}" if _SHELL_SYNTAX.search(cmd) and not wrapped else cmd))
-        if "[secret]" in cmd:
+        if c.get("prog") == "browser":                    # a login by hand: pentrail browser, not shot
+            L += ["#    a browser session to log in by hand: run it yourself",
+                  f"# pentrail browser {q(cmd.split(' ', 1)[-1])} --why {q(reason[:200])}"]
+        elif "[secret]" in cmd:
             L += ["#    needs a credential (masked): fill it in, then uncomment", "# " + run]
         elif (c.get("prog") or prog_of(cmd)) in INTERACTIVE:
             L += ["#    an interactive session: run it by hand, in a capture", "# " + run]
@@ -6352,7 +8589,7 @@ def show_lines(d, st, c):
     """(file, lines): a recorded command's output as it is in its file, starting at its
     command line. lines is None when the command cannot be found in a recording."""
     f = d / c["file"] if c.get("file") else None
-    if f and f.suffix == ".png" and f.with_suffix(".txt").is_file():
+    if f and f.suffix in (".png", ".svg") and f.with_suffix(".txt").is_file():
         f = f.with_suffix(".txt")                       # the text kept next to the screenshot
     if f and f.suffix == ".xml" and f.with_suffix(".nmap").is_file():
         f = f.with_suffix(".nmap")                      # nmap -oA: the normal output reads better
@@ -6389,7 +8626,10 @@ def cmd_show(args):
         die(f"No output for #{cid}: its file ({c.get('file') or 'none'}) is not on disk")
     if lines is None:
         die(f"Could not find #{cid} in {rel(d, f)} (recorded before pentrail 1.4); open the file itself")
-    out = redact_text(clean_terminal(strip_markers("\n".join(lines))))[0].rstrip("\n").split("\n")
+    out = redact_text(clean_terminal(strip_markers("\n".join(lines))))[0]
+    if actor():                                         # an assistant reads it: no stored credential
+        out = mask_secrets(out, st, c.get("prog"))
+    out = out.rstrip("\n").split("\n")
     n = 200 if args.n is None else args.n
     print("\n".join(out[:n] if n > 0 else out))
     if 0 < n < len(out):
@@ -6487,6 +8727,15 @@ def ai_brief(d, st):
         L.append("- PeTe rules: not in scope.md; the defaults apply (brute force, password spraying, "
                  "exploitation and denial of service deny; vulnerability scripts, credentialed "
                  "enumeration and sudo ask).")
+    expl = dict(RULE_DEFAULTS, **(rules or {})).get("exploitation", "deny")
+    if expl == "deny":
+        L.append("- Exploitation: deny. Stop at the finding; the tester decides whether to exploit it "
+                 "(they can open the gate with pentrail gate exploitation ask).")
+    else:
+        L.append(f"- Exploitation: {expl}. The tester opened the gate - you may propose exploits (run a "
+                 "known exploit, confirm a web finding), each through pentrail shot, in scope, recorded, "
+                 + ("asking every time" if expl == "ask" else "after one go per round")
+                 + ". Never brute force, spraying, DoS, mitm; surface hashes instead of cracking.")
     roe = re.search(r"^## Rules of engagement\n(.*?)(?=^## |\Z)", RULES_RE.sub("", _read(d / SCOPE_DOC)) + "\n",
                     re.S | re.M)
     filled = []
@@ -6541,10 +8790,75 @@ def ai_brief(d, st):
 _OVERRIDE = re.compile(r"(?<![\w-])scope-ok(?![\w-])|PENTRAIL_SCOPE_OK")
 _PROTECTED = re.compile(r"0-scope/|(?<![\w.-])(?:logbook\.md|state\.json|CLAUDE\.md)(?![\w.-])|\.claude/")
 _READERS = frozenset("cat less more head tail grep egrep fgrep rg wc diff cmp jq file stat ls tree cd".split())
+# where pentrail keeps credentials and tokens: an assistant reads them only masked, through
+# pentrail's own commands, and uses a token through {{jwt}} in a shot
+_SECRET_STORE = re.compile(r"(?<![\w.-])state\.json(?![\w.-])|(?<![\w.-])loot(?:/|(?![\w.-]))|(?<![\w-])\.browser/")
+
+def touches_secret_store(d, words, cwd):
+    """Does a command line reach project d's state.json, loot/ or browser profile: by name,
+    by a path that resolves there (./loot/x, ../box1/state.json, a link), or by a glob that
+    matches there (lo?t/*, sta*.json)? A URL's path is not a file, so URLs are skipped."""
+    import glob
+    root = os.path.realpath(str(d)) if d else ""
+    files, dirs = {os.path.join(root, "state.json")}, (os.path.join(root, "loot"), os.path.join(root, ".browser"))
+    for w in words:
+        if "://" in w:
+            continue
+        if _SECRET_STORE.search(w):
+            return True
+        if not root:
+            continue
+        for cand in [w] + ([w.split("=", 1)[1]] if "=" in w else []):
+            if not cand or cand.startswith("-"):
+                continue
+            path = cand if os.path.isabs(cand) else os.path.join(cwd or root, cand)
+            for m in (glob.glob(path) if any(ch in cand for ch in "*?[") else [path]):
+                r = os.path.realpath(m)
+                if r in files or any(r == x or r.startswith(x + os.sep) for x in dirs):
+                    return True
+    if root:                             # a walk of the project, or a folder above it, reaches the store too
+        for p in _recursive_roots(words, cwd or root):
+            r = os.path.realpath(p)
+            if r == root or root.startswith(r.rstrip(os.sep) + os.sep):
+                return True
+    return False
+
+_WALKS_ALWAYS = frozenset("rg ag ack find tar zip 7z rsync".split())
+_WALKS_WITH_R = {"grep": "rR", "egrep": "rR", "fgrep": "rR", "cp": "rRa", "scp": "r"}
+_PATTERN_FIRST = frozenset("grep egrep fgrep rg ag ack".split())
+
+def _recursive_roots(words, cwd):
+    """The folders a command walks recursively (grep -r, rg, find, tar, cp -r, ...), or []
+    when it does not walk. Without a folder named, these tools walk the current one."""
+    i = 0
+    while i < len(words) and (re.match(r"^\w+=", words[i]) or os.path.basename(words[i]) in ("sudo", "env", "nice", "nohup")):
+        i += 1
+    if i >= len(words):
+        return []
+    prog, args = os.path.basename(words[i]), words[i + 1:]
+    short = [a[1:] for a in args if a.startswith("-") and not a.startswith("--")]
+    walks = prog in _WALKS_ALWAYS or (prog in _WALKS_WITH_R and (
+        any(ch in s for s in short for ch in _WALKS_WITH_R[prog])
+        or any(a in ("--recursive", "--dereference-recursive", "--archive", "--directories=recurse") for a in args)))
+    if not walks:
+        return []
+    full = lambda ps: [os.path.join(cwd, os.path.expanduser(a)) for a in ps] or [cwd]   # join keeps absolute paths
+    if prog == "find":                   # find <paths...> <expression>: the paths come first
+        paths = []
+        for a in args:
+            if a.startswith(("-", "(", "!")):
+                break
+            paths.append(a)
+        return full(paths)
+    rest = [a for a in args if not a.startswith("-")]
+    if prog in _PATTERN_FIRST and rest and not any(a in ("-e", "-f", "--regexp", "--file") or a.startswith(("--regexp=", "--file="))
+                                                   for a in args):
+        rest = rest[1:]                  # the first plain word is the pattern
+    return full(rest)
 # pentrail commands that change PeTe's own guardrails (the scope, the guard, the PeTe
 # rules, PeTe itself) or hand it your shell: the tester's, whatever the settings say.
 _GUARD_CMDS = re.compile(r"(?:scope\s+(?:add|in|out|exclude|guard)|config\s+(?:scope_guard|scope_allow|pete_rules)"
-                         r"|(?:ai|pete)\s+(?:install|update|remove)|capture|redact|setup|update|upgrade|uninstall)(?:\s|$)")
+                         r"|(?:ai|pete)\s+(?:install|update|remove)|capture|redact|setup|update|upgrade|uninstall|panic|gate)(?:\s|$)")
 
 def split_cmdline(cmd):
     """A command line split into its commands at |, ||, &&, ; and & (and newlines), but
@@ -6577,10 +8891,13 @@ def split_cmdline(cmd):
 RULE_TOOLS = {
     "brute_force": {"hydra", "medusa", "ncrack", "patator", "crowbar", "legba"},
     "password_spraying": {"kerbrute", "sprayhound"},
-    "exploitation": {"msfconsole", "msfvenom", "sqlmap", "commix", "responder", "mitm6", "bettercap",
+    "mitm": {"responder", "mitm6", "bettercap", "ettercap", "arpspoof", "dnsspoof", "sslstrip", "pcredz"}
+            | {p + "ntlmrelayx" for p in ("", "impacket-")},
+    "cracking": {"hashcat", "john", "aircrack-ng"},
+    "exploitation": {"msfconsole", "msfvenom", "sqlmap", "commix",
                      "evil-winrm", "xfreerdp", "xfreerdp3", "rdesktop", "pth-winexe"}
                     | {p + n for p in ("", "impacket-") for n in (
-                        "ntlmrelayx", "secretsdump", "psexec", "wmiexec", "smbexec", "atexec", "dcomexec",
+                        "secretsdump", "psexec", "wmiexec", "smbexec", "atexec", "dcomexec",
                         "getuserspns", "getnpusers")},
     "dos": {"slowloris", "slowhttptest", "thc-ssl-dos", "t50", "goldeneye"},
     "vuln_scripts": {"nikto", "nuclei", "wpscan", "joomscan", "droopescan"},
@@ -6618,6 +8935,18 @@ def rule_of(cmd):
         return "root_commands"
     return None
 
+_RULE_ORDER = {"deny": 0, "ask": 1, "allow": 2}
+
+def pete_rule_for(cmd, rules=None):
+    """(rule, value) that decides a command run by an assistant: of the rules it falls
+    under (its tool, and credentialed_enum for a {{jwt}}, {{bearer}} or {{cookie}} token),
+    the strictest. (None, None) when only the scope decides."""
+    found = [r for r in (rule_of(cmd), "credentialed_enum" if TOKEN_PLACEHOLDER.search(cmd) else None) if r]
+    if not found:
+        return None, None
+    vals = [(r, (rules or RULE_DEFAULTS).get(r) or RULE_DEFAULTS.get(r, "ask")) for r in found]
+    return min(vals, key=lambda rv: _RULE_ORDER.get(rv[1], 1))
+
 def _shot_inner(words):
     """The command a 'pentrail shot ...' line runs, after shot's own options ([] for
     shot --last); None when the line is not a shot."""
@@ -6628,7 +8957,7 @@ def _shot_inner(words):
         w = words[i]
         if w == "--":
             return words[i + 1:]
-        if w in ("-l", "--label", "--by", "--why"):
+        if w in ("-l", "--label", "--by", "--why", "--mark", "--ok", "--dim", "--redraw", "-T", "--technique"):
             i += 2
         elif w.startswith("--last"):
             return []
@@ -6661,6 +8990,12 @@ def ai_pretooluse(data):
         return {"systemMessage": f"{SYM['warn']} pentrail guard: no pentrail project in this folder, "
                                  "so commands are not scope-checked."}
     st = load_state(d)
+    if st.get("halted"):                  # kill switch: PeTe does nothing until the tester clears it
+        h = st["halted"]
+        return _pretool("deny", "pentrail is halted (the tester hit the kill switch"
+                        + (f": {h['reason']}" if h.get("reason") else "")
+                        + "). Stop here and do nothing until they clear it with 'pentrail panic --clear'.",
+                        f"{SYM['err']} pentrail guard: halted (panic) - every command is blocked.")
     scope = Scope(d, st)
     cwd = data.get("cwd") or os.getcwd()
     if tool == "WebFetch":
@@ -6697,25 +9032,53 @@ def ai_pretooluse(data):
     for part in split_cmdline(expand_vars(cmd, env)):
         words, prog = _words(part), prog_of(part)
         inner = _shot_inner(words)
+        if inner and os.path.basename(inner[0]) == "pentrail" and _GUARD_CMDS.match(" ".join(inner[1:])):
+            deny.append(("changes PeTe's guardrails", f"`{_clip(part)}` wraps a pentrail command that changes the "
+                         "scope, the scope guard, the PeTe rules or PeTe itself in a shot: that is the tester's to run."))
+            continue
         if prog == "pentrail" and inner is None:
             i = next((k for k, w in enumerate(words) if os.path.basename(w) == "pentrail"), len(words))
             if _GUARD_CMDS.match(" ".join(words[i + 1:])):
                 deny.append(("changes PeTe's guardrails", f"`{_clip(part)}` changes the scope, the scope guard, "
                              "the PeTe rules or PeTe itself, or opens your shell: that is the tester's to run."))
+            elif words[i + 1:i + 2] == ["browser"] and any(w.split("=")[0] in ("--allow", "--proxy") for w in words):
+                deny.append(("widens the browser's reach", f"`{_clip(part)}`: --allow and --proxy let the browser go "
+                             "beyond the scope; that is the tester's to decide."))
+            elif words[i + 1:i + 2] == ["browser"]:    # a window for the tester, or a headless look
+                rule = "web_content_discovery" if "--headless" in words else "browser_login"
+                val = (rules or RULE_DEFAULTS).get(rule) or RULE_DEFAULTS.get(rule, "ask")
+                if val == "deny":
+                    deny.append((f"PeTe rule {rule}: deny", f"`{_clip(part)}` falls under {rule}, which the PeTe "
+                                 "rules deny (0-scope/scope.md)."))
+                elif val != "allow":
+                    ask.append(f"PeTe rule {rule}: {val}. PeTe wants to open "
+                               + ("a headless browser on" if rule != "browser_login" else
+                                  "a browser window for you to log in on") + f": {_clip(part, 120)}")
             continue                                   # pentrail's own commands guard themselves
+        if touches_secret_store(d, inner if inner is not None else words, cwd):
+            deny.append(("reads the credential store", f"`{_clip(part)}` reads state.json, loot/ or the browser "
+                         "profile, where pentrail keeps credentials and tokens. Use pentrail's own commands "
+                         "(they mask them), or {{jwt}} / {{cookie}} in a shot to use a token without seeing it. "
+                         "To search the evidence, point the tool at a folder without them, such as 1-enum/."))
+            continue
         if inner is None and _PROTECTED.search(part) and (prog not in _READERS or ">" in part):
             deny.append(("edits the tester's files", f"`{_clip(part)}` would change a file that is the tester's: "
                          "PeTe does not edit 0-scope/, the logbook, state.json, CLAUDE.md or .claude/."))
             continue
         target = " ".join(shlex.quote(w) for w in inner) if inner is not None else part
-        rule = rule_of(target) if target else None
+        rule, val = pete_rule_for(target, rules) if target else (None, None)
         if rule:
-            val = (rules or RULE_DEFAULTS).get(rule, "ask")
             if val == "deny":
-                deny.append((f"PeTe rule {rule}: deny", f"`{_clip(target)}` falls under {rule}, which the PeTe "
-                             "rules deny (0-scope/scope.md). It is the tester's to run, if at all."))
+                why = ("cracks hashes locally. PeTe does not crack in place: surface the hash instead (record it "
+                       "with pentrail cred add, show the tester) and ask - cracking often belongs on a GPU box "
+                       "outside pentrail. The tester can change cracking in 0-scope/scope.md."
+                       if rule == "cracking" else
+                       f"falls under {rule}, which the PeTe rules deny (0-scope/scope.md). It is the tester's "
+                       "to run, if at all.")
+                deny.append((f"PeTe rule {rule}: deny", f"`{_clip(target)}` " + why))
             elif val != "allow":
-                ask.append(f"PeTe rule {rule}: {val}. PeTe wants to run: {_clip(target, 120)}")
+                extra = " Surfacing the hash for a GPU box is often the better call." if rule == "cracking" else ""
+                ask.append(f"PeTe rule {rule}: {val}. PeTe wants to run: {_clip(target, 120)}" + extra)
         if inner is None:
             sends.append(part)                         # 'pentrail shot' checks its own scope
     bad, inside = [], []
@@ -7500,10 +9863,16 @@ def cmd_doctor(args):
         if not p: missing.append(tool)
         row(tool, bool(p), p or f"sudo apt install {apt}")
 
-    print(f"\n{B}Screenshots{N}")
-    r = CFG.get("termshot_cmd", "termshot")
-    p = shutil.which(r)
-    row(r, bool(p), p or TOOL_NOTES["termshot"])
+    print(f"\n{B}Screenshots and the browser{N}")
+    exe = browser_exe()
+    row("firefox (pentrail browser)", bool(exe), exe or "sudo apt install firefox-esr")
+    font = term_font(False)
+    row("console font (PNG)", bool(font), f"Terminus {font[0]}x{font[1]}, from console-setup" if font
+        else "sudo apt install console-setup-linux   (without it: SVG and text only, or termshot)")
+    if not font:
+        r = CFG.get("termshot_cmd", "termshot")
+        p = shutil.which(r)
+        row(r, bool(p), p or TOOL_NOTES["termshot"])
 
     print(f"\n{B}Enumeration{N} (suggested by 'next'; install what you use)")
     for tool, apt in tools_in("enum"):
@@ -8135,6 +10504,10 @@ HELP_SECTIONS = [
                             "scope, contradictions (out-of-scope name in a range) are listed."),
         ("scope guard strict|warn|off", "strict stops out-of-scope commands, warn only reports them",
                             "(logged). Outside a capture: the setting; inside: this capture only."),
+        ("panic [-m why]",  "Kill switch: stop in-flight commands, bring the VPN down and halt.",
+                            "Every target command and all of PeTe refuse until: panic --clear."),
+        ("gate <rule> <off|ask|allow>", "Tester's switch: open a PeTe rule (exploitation, creds, ...).",
+                            "off = deny. Brute force, spraying, DoS, mitm, cracking stay deny."),
     ]),
     ("WHAT YOU FOUND", [
         ("hosts [host]",    "Hosts with their ports; one host shows ports, web, names, leads.",
@@ -8145,14 +10518,27 @@ HELP_SECTIONS = [
         ("flag <name> <value>", "Record a flag (user/root also marks the box owned)."),
         ("shot [-l label] <cmd>", "Run a command and keep a screenshot + text as evidence.",
                             "-q: print only 'Saved:' + what was new, exit with the tool's code;",
-                            "--by <name> (or $PENTRAIL_ACTOR): who ran it; --why: what for."),
+                            "--by <name> (or $PENTRAIL_ACTOR): who ran it; --why: what for;",
+                            "-T <id>: tag a MITRE ATT&CK technique (see 'techniques')."),
         ("shot --last [lines]", "During a capture: screenshot what you just ran."),
+        ("browser [url]",   "A browser for in-scope login: blocks the rest, keeps tokens, paths",
+                            "and screenshots; then shot -- curl -H 'Authorization: Bearer {{jwt}}' ..."),
         ("ingest <file>",   "Read a saved tool output (nmap -oN/-oX, ffuf, gobuster, ...)."),
         ("note [-t host] <text>", "A quick note on the active box (or another host); in notes.md",
                             "and enum.md. Hosts, #3, F01 and N2 in the text become links."),
         ("notes [host]",    "List notes (one host: its own and those that mention it);",
                             "notes edit <N> \"<text>\" / notes rm <N>."),
         ("log [n]",         "The logbook: everything that happened, with times."),
+        ("repo scan <path>", "Scan a local repo/folder: inventory, deps, TODO/FIXME, masked",
+                            "secrets and improvements -> repo/<name>.md. repo list | repo report."),
+    ]),
+    ("PLAN & RUN  (without AI)", [
+        ("round [host] [--go]", "Run the not-yet-done steps of 'next' for a host, each through",
+                            "'shot', on your go. --skip 3,5 leaves steps out."),
+        ("step add <port|web> \"<cmd>\"", "Your own steps for a port/service/web (with {t} {url} {name} {p}):",
+                            "they join next --steps, PeTe's plan and 'round'. step | step rm S1."),
+        ("objective(s)",    "The engagement's goals (OPPLAN): add | <active|blocked|met> <id> | rm.",
+                            "met/blocked carry evidence or a reason; show in the report and graph."),
     ]),
     ("TRACE  (what ran, by you or an AI assistant)", [
         ("seen <host> <tool|script|text>", "Already run against that host (or running now)? Exit 0 with the",
@@ -8162,6 +10548,10 @@ HELP_SECTIONS = [
         ("show <id> [-n lines]", "The recorded output of one command, from its command line on."),
         ("runbook [-H host] [--by who]", "What ran, as a script that runs it again through 'shot':",
                             "a retest, or PeTe's round once more. --ids, --phase, -o file."),
+        ("graph [--format f] [-o file]", "The record as a graph (hosts, services, leads, findings,",
+                            "creds, pivots) for Neo4j/BloodHound/Gephi: json, graphml or cypher."),
+        ("techniques",      "MITRE ATT&CK coverage: techniques you tagged on shots (shot -T),",
+                            "by tactic, with the commands that exercised each. --json."),
     ]),
     ("PeTe  (optional: the AI layer for Claude Code; 'pete' and 'ai' are the same command)", [
         ("pete",            "PeTe in the active project: installed or not, and what to do next."),
@@ -8262,18 +10652,52 @@ DETAILS = {
          " 'vpn auto-restarted' line to the logbook. Asks for sudo once up front so it",
          " is allowed to restart openvpn later."],
         "pentrail watch 20"),
+    "browser": ("Log in to an in-scope web app by hand; pentrail keeps the tokens.",
+        "pentrail browser [url] [--allow host] [--headless] [--for seconds] [--proxy host:port] [--why text]",
+        ["Opens Firefox with a fresh profile (inside the project, removed afterwards), driven",
+         " over WebDriver BiDi. Every request a page makes stops at pentrail first: in scope,",
+         " your own machine or a host you --allow (a single sign-on page) goes on; anything",
+         " else is blocked in strict mode and listed, like the scope guard does for commands.",
+         "While you log in, pentrail keeps from in-scope hosts: JWTs and bearer tokens in",
+         " requests, auth cookies (HttpOnly ones too), tokens a page stores in localStorage or",
+         " sessionStorage, the paths the pages call (into the web docs), and a screenshot",
+         " whenever a page settles (the same picture is kept once). Close the window or press",
+         " Ctrl-C when you are done.",
+         "Tokens become credentials (kind jwt, bearer or cookie; an assistant only sees them",
+         " masked) and loot/tokens.env (mode 600: source it in your shell). A JWT is decoded",
+         " (who, roles, algorithm, expiry; never verified), and what deserves a look becomes a",
+         " lead: alg none, HS* with one shared secret, kid/jku/x5u in the header, no expiry.",
+         "Use a token without showing it: {{jwt}}, {{bearer}} or {{cookie}} in a shot is the",
+         " newest one for the command's host ({{jwt:<host>}} for another). The record, the",
+         " logbook and the screenshot keep the placeholder; a runbook rerun takes the newest.",
+         "--headless: no window, for a look and screenshots during recon. --for: close after",
+         " that many seconds. --proxy: through Burp or ZAP (their certificates are accepted).",
+         "PeTe: a window is browser_login (ask), --headless is web_content_discovery, and a",
+         " {{jwt}} in a shot is credentialed_enum (ask). It never reads the tokens themselves."],
+        "pentrail browser https://app.box.htb/login --allow login.microsoftonline.com   ;   "
+        "pentrail shot -- curl -s -H 'Authorization: Bearer {{jwt}}' https://app.box.htb/api/users"),
     "shot": ("Keep a terminal screenshot as evidence, hands-off.",
-        "pentrail shot [-q] [--by name] [-l label] <command ...>   |   pentrail shot --last [lines]",
-        ["<command>: checks it against the scope, runs it once, saves a PNG (via termshot)",
-         " and the text to the current phase's evidence/ folder (<box>_<date>_<label>), logs",
-         " it, scrubs your redacted secrets, and reads the output like a capture does, with",
-         " this command as 'Found by'. Flags go after the command name (or after --).",
+        "pentrail shot [-q] [--by name] [-l label] [--why text] [--mark re] <command ...>   |   "
+        "shot --last [lines]   |   shot --redraw <id> --mark re",
+        ["<command>: checks it against the scope, runs it once, saves a terminal screenshot",
+         " (PNG and SVG) and the text to the current phase's evidence/ folder",
+         " (<box>_<date>_<label>), logs it, scrubs your redacted secrets, and reads the output",
+         " like a capture does, with this command as 'Found by'. Flags go after the command",
+         " name (or after --).",
+         "The screenshot is drawn by pentrail: the tool's colours, the command at a prompt, a",
+         " header (project, label, time, who ran it) and the --why as its caption. The PNG uses",
+         " the console font Terminus (console-setup-linux); without it you get the SVG, or a",
+         " PNG from termshot when 'pentrail config termshot_cmd' finds one.",
+         "--mark / --ok / --dim <regex> (each may repeat, case ignored): lines that match turn",
+         " red (what matters), green (what worked) or grey (noise). Past 60 lines the picture",
+         " keeps the start, the marked lines and the end; the text file keeps everything.",
+         "--redraw <id> --mark ...: draw a recorded command's screenshot again, now that you",
+         " know which lines matter. The text evidence is not touched; the logbook says who",
+         " redrew it with which marks.",
          "--last: while a capture is recording, screenshot the output since your previous",
          " --last (or the last N lines). This is how you snapshot a task you just ran",
          " interactively, without re-running it. It needs a capture, because a tool cannot",
          " read your terminal scrollback by itself.",
-         "No termshot installed? It still saves text evidence and parses it; set a renderer",
-         " with 'pentrail config termshot_cmd <cmd>'.",
          "-q / --quiet: the same, but it prints only 'Saved:' and what was new (the output is",
          " in the evidence file) and exits with the tool's own exit code. Exit 3 always means",
          " the scope guard stopped it (BLOCKED goes to stderr); a tool's own 3 becomes 1.",
@@ -8284,7 +10708,8 @@ DETAILS = {
          " a tool the PeTe rules in 0-scope/scope.md deny is not run (exit 3).",
          "--why \"<reason>\": why it runs, kept with the command. 'trace', the logbook and",
          " 'runbook' show it, so whoever reads the record knows what the step was for."],
-        "pentrail shot -l whoami id   ;   pentrail shot -q --by pete --why \"server headers\" -l web -- curl -sI http://10.10.10.5"),
+        "pentrail shot -l whoami id   ;   pentrail shot -q --why \"SMB signing\" --mark \"not required\" -- "
+        "nmap -p445 --script smb2-security-mode 10.10.10.5   ;   pentrail shot --redraw 12 --mark 'db.sql'"),
     "ingest": ("Same parsing as capture, but on a file you already saved.",
         "pentrail ingest <file>",
         ["Reads any tool output (gobuster, ffuf, nmap, enum scripts, ...) and extracts",
@@ -8306,6 +10731,17 @@ DETAILS = {
          "rm: delete a wrong or mis-tagged vector by id.",
          "Outcome: the vector shows up in 'pentrail vectors' and the change is logged."],
         'pentrail vector add "SQLi in login.php?id=" -t sqli   ;   pentrail vector working 3'),
+    "objective": ("The engagement's objectives: what you set out to achieve, and the outcome.",
+        'pentrail objective add "<goal>" [-t <host>]  |  objective <active|blocked|met|open|dropped> <id> [evidence|reason]  |  objective rm <id>',
+        ["Borrowed from an operation plan (OPPLAN): a round gets a purpose, not just steps.",
+         "add: a goal (auto-numbered O1, O2 ...), on the active box or -t <host>.",
+         "A status verb moves it: 'active' (being worked), 'blocked' (give the blocker as the",
+         " rest of the line), 'met' (give the evidence - a finding F01 or a command #12),",
+         " 'open' again, or 'dropped'. 'objective 3 met F02' and 'objective met O3 F02' both work.",
+         "rm deletes one. Objectives head the report (aims and outcomes) and become Objective",
+         " nodes in 'pentrail graph' (TARGETS the host). PeTe may propose and advance them;",
+         " dropping and removing are yours."],
+        'pentrail objective add "read the backups dump" -t 10.10.10.5   ;   pentrail objective met O1 F02'),
     "doctor": ("Check your environment so nothing fails later for a missing tool.",
         "pentrail doctor",
         ["Lists core tools (openvpn, ip, ping, script), the screenshot renderer, and the",
@@ -8437,17 +10873,18 @@ DETAILS = {
          " capture. Exit 0 and the matching commands if it ran (or runs), 1 if not."],
         "pentrail seen 10.10.10.5 gobuster   ;   pentrail seen 10.10.10.5 -p-"),
     "trace": ("See what ran against each host, when, by whom and where its output is.",
-        "pentrail trace [-H host] [-t tool] [--json]",
+        "pentrail trace [-H host] [-t tool] [--by who] [--sort old|new] [--json]",
         ["Per host, oldest first: command id, time, phase, who ran it (you, or the name of an",
          " AI assistant or script), where it came from (capture = a recording in evidence/*.log,",
          " shot = evidence/*.txt, ingest = a tool file in scans/), exit code, the command and",
          " its output file. A range scan is listed under every host in it, and so is a command",
          " whose results landed on that host. 'Running now' lists what has not finished yet.",
          "-t keeps one tool (or nmap script, or text). --by keeps one actor's commands (pete,",
-         " a script's name, or 'you'). A command run with --why shows its reason under it.",
+         " a script's name, or 'you'). --sort new shows the newest command first within each",
+         " host (default old = oldest first). A command run with --why shows its reason under it.",
          " --json is for scripts: passwords in command lines are masked.",
          "To run what you see again: 'pentrail runbook' with the same filters."],
-        "pentrail trace -H 10.10.10.5   ;   pentrail trace --by pete   ;   pentrail trace -t nmap --json"),
+        "pentrail trace -H 10.10.10.5   ;   pentrail trace --by pete --sort new   ;   pentrail trace -t nmap --json"),
     "runbook": ("Turn what ran into a script that runs it again, for a retest or to repeat PeTe's work.",
         "pentrail runbook [-H host] [-t tool] [--by who] [--phase p] [--ids 3,7] [-o file]",
         ["The recorded commands that match (the same filters as trace), oldest first, as a",
@@ -8460,6 +10897,60 @@ DETAILS = {
          "-o writes the script to a file (mode 700) and logs it; without -o it is printed.",
          " Read it, then: sh <file>."],
         "pentrail runbook --by pete --ids 14,15,16 -o rerun.sh   ;   pentrail runbook -H 10.10.10.5"),
+    "graph": ("Export the record as a graph, for Neo4j, a BloodHound-style viewer or Gephi.",
+        "pentrail graph [--format json|graphml|cypher] [-o file]",
+        ["Everything you recorded already forms a graph; this writes it out. Nodes: the",
+         " project, each host, its services and web paths, the leads, the findings, the",
+         " credentials and the commands that ran. Edges follow the usual convention so a",
+         " graph-trained eye reads it: CONTAINS, EXPOSES (host->service), HOSTS (host->url),",
+         " RUNS (command->host), HAS_VULN (->finding/lead), LEADS_TO (lead->finding),",
+         " DERIVED_FROM (lead->command), AUTHENTICATES_TO (cred->host) and PIVOTS_TO",
+         " (host->host, from 'pentrail pivot').",
+         "--format json (default, a {nodes, edges} document), graphml (for Gephi/yEd) or",
+         " cypher (MERGE statements to load into Neo4j). -o writes to a file; without it the",
+         " graph is printed. Read-only - it changes nothing - and credentials are masked, the",
+         " same as 'trace' and '--json', so the export holds no secret.",
+         "The GUI's 'Explore' web is this same graph; the export is its terminal twin."],
+        "pentrail graph --format cypher -o box.cypher   ;   pentrail graph | jq '.nodes[].kind'"),
+    "techniques": ("MITRE ATT&CK coverage: the techniques you tagged on shots, by tactic.",
+        "pentrail techniques [--json]",
+        ["Tag a step with its ATT&CK technique when you run it:",
+         "  pentrail shot -T T1046 --why 'service discovery on 445' -- nmap -p445 10.10.10.5",
+         "-T (or --technique) is repeatable and takes an id like T1046 or a sub-technique",
+         " T1021.002; '1046' and 't1046' are accepted and normalised. 'techniques' then lists",
+         " what the engagement exercised, grouped by tactic, with the commands behind each (so",
+         " you can read them with 'pentrail show'). The report gets an ATT&CK techniques table,",
+         " and 'pentrail graph' adds a Technique node per id with a USES_TECHNIQUE edge from the",
+         " command. A common set of ids carry a name and a tactic; an unknown id is still",
+         " recorded and shown by its id. PeTe may tag its own steps - good for the trail."],
+        "pentrail shot -T T1135 -- smbclient -L //10.10.10.5/ -N   ;   pentrail techniques"),
+    "panic": ("Kill switch: stop everything and lock the project down until you clear it.",
+        "pentrail panic [-m <why>] | pentrail panic --clear",
+        ["When something goes wrong - a command hitting the wrong host, a tool running away,",
+         " a client calling to stop - 'panic' stops it all at once. It signals the pentrail",
+         " commands still in flight (your shots, PeTe's), brings the VPN down to cut the route",
+         " to the lab, and sets a halt flag. While halted, the scope gate refuses every target",
+         " command (shot and capture) and the guardrail denies every command and fetch PeTe",
+         " makes - both fail closed - so nothing new touches a target. Read-only commands",
+         " (status, trace, graph, show) still work, so you can look at what happened.",
+         "It is yours, not PeTe's: PeTe can neither set nor clear it. A foreground tool you",
+         " started in your own shell is not pentrail's to kill - check it has really stopped.",
+         "'panic --clear' lifts the halt and lets work run again; -m records why you hit it."],
+        "pentrail panic -m 'client asked us to stop'   ;   pentrail panic --clear"),
+    "gate": ("Open or close a PeTe rule - the tester's deliberate opt-in for gated work.",
+        "pentrail gate <rule> <off|ask|allow>",
+        ["By default PeTe does recon, enumeration, triage and reporting and stops at the finding.",
+         " 'gate' lets you, the tester, open a rule so PeTe may go further - on this project only,",
+         " written into 0-scope/scope.md where you can see and edit it. off = deny, ask = PeTe's",
+         " own yes every time, allow = after one 'go' per round.",
+         "Gateable rules: exploitation (run a known exploit, confirm a web finding), credentialed_enum",
+         " (use creds already found or handed to PeTe), vuln_scripts, browser_login, root_commands.",
+         "Even with a gate open PeTe stays on the rails: in scope, through 'pentrail shot', asking",
+         " per command, every step recorded - and it can never open a gate itself (gate is the",
+         " tester's, like scope and panic).",
+         "Refused: brute_force, password_spraying, dos, mitm and cracking stay deny whatever you pass;",
+         " a tester who truly wants one edits scope.md by hand."],
+        "pentrail gate exploitation ask   ;   pentrail gate credentialed_enum allow   ;   pentrail gate exploitation off"),
     "show": ("Read the output of one command again, without running it again.",
         "pentrail show <id> [-n lines]",
         ["Prints what a recorded command printed, colours and progress bars stripped, from",
@@ -8467,6 +10958,41 @@ DETAILS = {
          " its text evidence, for an ingested file the file itself. Ids are in 'pentrail",
          " trace' and 'pentrail seen'. -n limits it (default 200 lines, 0 = all)."],
         "pentrail show 12   ;   pentrail show 12 -n 0 | less"),
+    "repo": ("Scan a local repo or folder you own and write a code-review report with improvements.",
+        "pentrail repo scan <path> [--name NAME]   |   pentrail repo list   |   pentrail repo report [name]",
+        ["Static and read-only: it reads your files, it never runs them. It counts files and",
+         " lines per language, finds dependency manifests (requirements.txt, package.json,",
+         " go.mod, Cargo.toml, Dockerfile, ...), TODO/FIXME/HACK markers, the largest files,",
+         " and lines that look like a key, token or password. A spotted secret is shown by",
+         " type and location with its value masked - the value is never stored, and the whole",
+         " report goes through your redact list - so nothing an AI assistant reads holds a",
+         " credential.",
+         "The report lands in repo/<name>.md with an Improvements section (missing tests,",
+         " README or LICENSE, oversized files, secrets to rotate, markers to triage), ordered",
+         " High/Medium/Low. PeTe can read it and turn the real ones into patches.",
+         "It refuses to scan the project's own loot/ or .browser/ (its secret store).",
+         "repo list shows what was scanned; repo report [name] prints the report's path."],
+        "pentrail repo scan ~/code/myapp   ;   pentrail repo scan . --name webapp   ;   pentrail repo list"),
+    "round": ("Run a round of enumeration yourself, no AI: the steps of 'next' not done yet.",
+        "pentrail round [host] [--skip 3,5] [--go]",
+        ["Takes the per-port steps 'pentrail next --steps' would show for the host (the active",
+         " box by default), drops the ones already run, checks each against the PeTe rules, and",
+         " runs them one by one through 'pentrail shot' - so each is scope-checked, recorded and",
+         " repeatable. It prints the round and asks before running; --go skips the prompt.",
+         " --skip leaves step numbers out. A step the rules mark ask is shown but not run on its",
+         " own; a deny step is never run. An actor (PENTRAIL_ACTOR) cannot drive a round: PeTe",
+         " runs its rounds itself, one shot per step."],
+        "pentrail round 10.10.10.5   ;   pentrail round --skip 2,4 --go"),
+    "step": ("Add your own enumeration steps to a project; they feed next, PeTe's plan and 'round'.",
+        "pentrail step   |   pentrail step add <port|service|web> \"<command>\"   |   pentrail step rm S<id>",
+        ["No args lists your steps. 'add' takes a port (445), a service name (smb, http, winrm)",
+         " or 'web', then a command with the host in it: {t} is the IP, {name} its hostname (else",
+         " the IP), {url} is scheme://IP:port and {p} the port. The step then shows up for every",
+         " host with that port/service open, in 'pentrail next --steps', in PeTe's plan and in",
+         " 'pentrail round'. Use {{jwt}}/{{cookie}} for a token, never a real secret (secrets are",
+         " masked). 'rm S<id>' removes one; what it already ran stays in the record. The steps are",
+         " the tester's: an actor cannot add or remove them."],
+        "pentrail step add smb \"enum4linux-ng -A {t}\"   ;   pentrail step add web \"curl -sI {url}\" --why headers"),
     "config": ("Show or change settings.",
         "pentrail config [key] [value]",
         ["No args prints all; a key prints its value; key + value sets it. Keys include",
@@ -8673,12 +11199,14 @@ DETAILS.update({
          " doc lists the commands. 'pentrail capture <phase>' sets it too."],
         "pentrail phase foothold"),
     "finding": ("Write up a vulnerability: one file per finding, reused by the report.",
-        "pentrail finding [<vector-id> | \"<title>\" | F01] [-s severity]",
-        ["No args lists findings by severity. A vector id creates 5-report/findings/F01-....md",
-         " prefilled with severity, weakness, asset, the command that found it, the output",
-         " and the evidence file; a title creates an empty one. F01 prints it clean, ready to",
-         " paste into a bug bounty platform. Fill in Summary, Impact and Remediation."],
-        "pentrail finding 3   ;   pentrail finding \"Exposed .git directory\" -s low"),
+        "pentrail finding [<vector-id> | \"<title>\" | F01] [-s severity] [--sort severity|asset|id|status] [--status s]",
+        ["No args lists findings. --sort orders them by severity (default), asset, id or",
+         " status; --status keeps only one status (e.g. open, confirmed). A vector id creates",
+         " 5-report/findings/F01-....md prefilled with severity, weakness, asset, the command",
+         " that found it, the output and the evidence file; a title creates an empty one. F01",
+         " prints it clean, ready to paste into a bug bounty platform. Fill in Summary, Impact",
+         " and Remediation."],
+        "pentrail finding --sort asset   ;   pentrail finding --status open   ;   pentrail finding \"Exposed .git\" -s low"),
     "report": ("Fill the report template from everything you recorded, and export it.",
         "pentrail report [--mask] [--html] [--pdf]",
         ["5-report/report.md has your sections (executive summary, conclusion) and auto blocks",
@@ -8778,10 +11306,26 @@ def build_parser():
                    help="print only where it was saved and what was new; exit with the tool's exit code")
     s.add_argument("--by", help="who runs it, kept with the command (default: $PENTRAIL_ACTOR, else you)")
     s.add_argument("--why", help="why it runs, kept with the command: trace, the logbook and runbook show it")
+    s.add_argument("-T", "--technique", action="append", metavar="ID",
+                   help="tag with a MITRE ATT&CK technique id (T1046, T1021.002); repeatable")
+    s.add_argument("--mark", action="append", metavar="REGEX", help="highlight matching lines in red: what matters")
+    s.add_argument("--ok", action="append", metavar="REGEX", help="highlight matching lines in green: what worked")
+    s.add_argument("--dim", action="append", metavar="REGEX", help="grey out matching lines: noise")
+    s.add_argument("--redraw", metavar="ID", help="draw command ID's screenshot again, with --mark/--ok/--dim")
     s.add_argument("--last", nargs="?", const=0, type=int,
                    help="screenshot the active capture's recent output (optionally last N lines)")
     s.add_argument("command", nargs=argparse.REMAINDER)
     s.set_defaults(func=cmd_shot)
+    s = sub.add_parser("browser", help="open a browser for in-scope login: keeps tokens, paths and screenshots")
+    s.add_argument("url", nargs="?", help="where to start (default: the active box)")
+    s.add_argument("--allow", action="append", metavar="HOST", help="also let the browser reach HOST (an SSO page)")
+    s.add_argument("--headless", action="store_true", help="no window: a look and screenshots, for recon")
+    s.add_argument("--for", dest="seconds", type=int, help="close after this many seconds")
+    s.add_argument("--proxy", metavar="HOST:PORT", help="send the traffic through a proxy (Burp, ZAP)")
+    s.add_argument("--shots", type=int, default=30, help="screenshots at most (default 30)")
+    s.add_argument("--by", help="who runs it (default: $PENTRAIL_ACTOR, else you)")
+    s.add_argument("--why", help="why it runs, kept with the session")
+    s.set_defaults(func=cmd_browser)
     s = sub.add_parser("ingest", help="read a saved tool output file")
     s.add_argument("file"); s.set_defaults(func=cmd_ingest)
     s = sub.add_parser("next", aliases=["suggest"],
@@ -8791,14 +11335,38 @@ def build_parser():
                    help="the standard enumeration steps per port as commands ('suggest' does this too)")
     s.add_argument("--json", action="store_true", help="the plan as JSON: playbook and coverage steps")
     s.set_defaults(func=cmd_next)
+    s = sub.add_parser("round", help="run a round without AI: the not-yet-done steps of 'next', on your go")
+    s.add_argument("host", nargs="?", help="a host other than the active box")
+    s.add_argument("--skip", help="step numbers to leave out: --skip 3,5")
+    s.add_argument("--go", action="store_true", help="run it now without the prompt")
+    s.set_defaults(func=cmd_round)
+    s = sub.add_parser("step", help='your own steps: step | step add <port|service|web> "<cmd with {t}/{url}/{name}>" | step rm S<id>')
+    s.add_argument("action", nargs="?"); s.add_argument("rest", nargs=argparse.REMAINDER)
+    s.set_defaults(func=cmd_step)
     s = sub.add_parser("seen", help="already run against a host? seen <host> <tool|nse-script|text>")
     s.add_argument("host"); s.add_argument("what", nargs=argparse.REMAINDER)
     s.set_defaults(func=cmd_seen)
     s = sub.add_parser("trace", help="what ran per host: time, phase, who, capture/shot/ingest, output file")
     s.add_argument("-H", "--host", help="one host"); s.add_argument("-t", "--tool", help="one tool (or script, or text)")
     s.add_argument("--by", help="one actor's commands: pete, a script's name, or 'you'")
+    s.add_argument("--sort", choices=["old", "new"], default="old", help="order within each host: old (oldest first, default) or new (newest first)")
     s.add_argument("--json", action="store_true", help="as JSON (no credentials)")
     s.set_defaults(func=cmd_trace)
+    s = sub.add_parser("graph", help="export the record as a graph (Neo4j/BloodHound/Gephi): JSON, GraphML or Cypher")
+    s.add_argument("--format", choices=["json", "graphml", "cypher"], default="json", help="output format (default json)")
+    s.add_argument("-o", "--output", help="write to a file instead of stdout")
+    s.set_defaults(func=cmd_graph)
+    s = sub.add_parser("techniques", help="MITRE ATT&CK coverage: techniques tagged on shots, by tactic")
+    s.add_argument("--json", action="store_true", help="as JSON")
+    s.set_defaults(func=cmd_techniques)
+    s = sub.add_parser("gate", help="tester's switch: open a PeTe rule - gate <rule> <off|ask|allow>")
+    s.add_argument("rule", help="exploitation, credentialed_enum, vuln_scripts, browser_login or root_commands")
+    s.add_argument("value", help="off (= deny), ask or allow")
+    s.set_defaults(func=cmd_gate)
+    s = sub.add_parser("panic", help="kill switch: stop everything and lock pentrail down until you clear it")
+    s.add_argument("--clear", action="store_true", help="lift the halt and let work run again")
+    s.add_argument("-m", "--reason", nargs="*", help="why you hit it (recorded)")
+    s.set_defaults(func=cmd_panic)
     s = sub.add_parser("runbook", help="what ran, as a script that runs it again through pentrail shot")
     s.add_argument("-H", "--host", help="one host"); s.add_argument("-t", "--tool", help="one tool (or script, or text)")
     s.add_argument("--by", help="one actor's commands: pete, a script's name, or 'you'")
@@ -8810,15 +11378,28 @@ def build_parser():
     s.add_argument("id"); s.add_argument("-n", "--lines", dest="n", type=int,
                                          help="lines to print (default 200, 0 = all)")
     s.set_defaults(func=cmd_show)
+    s = sub.add_parser("repo", help="scan a local repo/folder, report improvements: repo scan <path> | list | report")
+    s.add_argument("action", nargs="?", help="scan | list | report")
+    s.add_argument("path", nargs="?", help="the folder to scan (or, for 'report', a repo name)")
+    s.add_argument("--name", help="name for the report (default: the folder name)")
+    s.set_defaults(func=cmd_repo)
 
     s = sub.add_parser("vector", aliases=["vectors"], help='leads: list | add "<desc>" [-t type] | <status> <id> | rm <id>')
     s.add_argument("action", nargs="?"); s.add_argument("rest", nargs="*")
     s.add_argument("-t", "--type", help="category, e.g. web/sqli/rce/privesc/lateral (any string)")
     s.set_defaults(func=cmd_vector)
+    s = sub.add_parser("objective", aliases=["objectives"],
+                       help='goals (OPPLAN): list | add "<goal>" [-t host] | <active|blocked|met|open|dropped> <id> | rm <id>')
+    s.add_argument("action", nargs="?"); s.add_argument("rest", nargs="*")
+    s.add_argument("-t", "--host", help="host the objective is on (default: the active box)")
+    s.add_argument("--by", help="who set/advanced it (default: $PENTRAIL_ACTOR, else you)")
+    s.set_defaults(func=cmd_objective)
     s = sub.add_parser("cred", aliases=["creds"], help="credentials: list | add <user:secret> | rm <n> | users | passwords | hashes | export")
     s.add_argument("action", nargs="?"); s.add_argument("rest", nargs="*"); s.set_defaults(func=cmd_cred)
     s = sub.add_parser("finding", aliases=["findings"], help="findings: list | <vector-id> | \"<title>\" | F01")
     s.add_argument("rest", nargs="*"); s.add_argument("-s", "--severity")
+    s.add_argument("--sort", choices=["severity", "asset", "id", "status"], help="order the list (default severity)")
+    s.add_argument("--status", help="list only findings with this status (e.g. open, confirmed)")
     s.set_defaults(func=cmd_finding)
     s = sub.add_parser("flag", help="record/list a flag: flag user <value> | flag (list)")
     s.add_argument("name", nargs="?", default=""); s.add_argument("value", nargs="*"); s.set_defaults(func=cmd_flag)
@@ -8890,6 +11471,7 @@ def build_parser():
     return p
 
 HELP_ALIASES = {"vectors": "vector", "creds": "cred", "findings": "finding", "map": "hosts",
+                "objectives": "objective",
                 "ls": "list", "connect": "up", "stop": "down", "st": "status", "diag": "check",
                 "suggest": "next", "upgrade": "update", "pete": "ai", "etchosts": "hostfile"}
 
@@ -8921,6 +11503,8 @@ def main():
         except Exception:
             print("PeTe")
         sys.exit(0)
+    if len(sys.argv) > 2 and sys.argv[1] == "_termshot":   # auto_shot's picture, in the background
+        sys.exit(termshot_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "_hook":       # called by the capture shell
         try:
             sys.exit(hook_main(sys.argv[2:]))

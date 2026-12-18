@@ -20,6 +20,12 @@ pentrail shot -q --by pete --why "<hypothesis>" -l <label> -- <command>
   `nmap ... -oA 1-enum/scans/<name>`, `ffuf ... -o 1-enum/scans/<name>.json`. pentrail reads
   `1-enum/scans/` by itself (`next`, `report`) or now with `pentrail ingest <file>`.
 - Labels: short, no spaces (`nmap-full`, `smb-null`, `ferox-80`).
+- A token from `pentrail browser` goes into a shot as `{{jwt}}`, `{{bearer}}` or `{{cookie}}`
+  (filled in for the run only; you never see it). See `web-enum` for logging in.
+- Every shot is also a terminal screenshot, with your `--why` as its caption. When you know
+  beforehand what a hit looks like, mark it: `--mark '<regex>'` (red), `--ok` (green),
+  `--dim` (grey, noise). Afterwards: `pentrail shot --redraw <id> --mark '<regex>'` marks
+  the lines that matter in command `<id>`'s screenshot; its text is not touched.
 - Long scans: run the shot in the background and go on with short steps.
 
 ## Read before you run
@@ -53,9 +59,25 @@ pentrail runbook --by pete [-H host] [--ids 3,7] [-o file]
 `pentrail target <host>`, `pentrail set <key> <value>`, `pentrail hostfile add <ip> <name>`,
 `pentrail cred ...`, `pentrail up|down|restart`, anything with `sudo`.
 
+`pentrail repo scan <path> [--name NAME]` — review a local repo/folder the tester owns
+(read-only; it never runs the code). Writes `repo/<name>.md`: inventory, deps, TODO/FIXME,
+largest files, masked secrets and ranked improvements. `repo list`, `repo report [name]`.
+Read the report and turn the real suggestions into patches; it refuses `loot/`/`.browser/`.
+
+## Gated work (only when the tester has opened it)
+
+Default: you stop at the finding. The tester may open a rule with `pentrail gate <rule>
+<off|ask|allow>` (tester-only — you cannot run it). Your brief's **Exploitation:** line shows
+the setting. When `exploitation`/`credentialed_enum` is `ask`/`allow` you may, through
+`pentrail shot` and one step at a time: run a known exploit, use credentials already found,
+or confirm a web finding by making it return proof. Propose the command and what it proves
+first; stop at the smallest proof. Never brute force, spraying, DoS, mitm; surface hashes
+instead of cracking. Gate closed → "not allowed by the PeTe rules"; never ask the tester to
+open it.
+
 ## Never
 
-`pentrail scope add|out|guard`, `pentrail config ...`, `pentrail capture`,
+`pentrail scope add|out|guard`, `pentrail config ...`, `pentrail gate ...`, `pentrail capture`,
 `pentrail pete install|update|remove`, `pentrail redact`, `setup`, `update`, `uninstall`,
 `scope-ok`, `PENTRAIL_SCOPE_OK`. Editing `0-scope/`, `logbook.md`, `state.json`, `CLAUDE.md`
 or `.claude/`. Reading `loot/` or `state.json`.

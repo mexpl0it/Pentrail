@@ -24,8 +24,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: zsh, for the capture test in zsh
-        run: sudo apt-get install -y --no-install-recommends zsh
+      - name: zsh for the capture test, the console font for screenshot PNGs
+        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zsh console-setup-linux
       - name: compile
         run: python -m py_compile pentrail.py
       - name: unit tests

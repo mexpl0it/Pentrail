@@ -24,7 +24,7 @@ the finding file with your file tools.
 | Summary | two sentences: what is wrong, where |
 | Impact | what an attacker gains, in the client's terms; no exaggeration |
 | Steps to reproduce | numbered steps, each with the command and its id (`#16`); the tester must be able to repeat them with `pentrail runbook --ids ...` |
-| Evidence | the evidence files pentrail linked; quote the lines that matter |
+| Evidence | the evidence files pentrail linked, with the screenshot of the command that found it; quote the lines that matter and mark them in the screenshot first (`pentrail shot --redraw <id> --mark '<regex>'`) |
 | Remediation | the concrete fix (version, setting, config line), and a reference |
 | References | CVE, CWE, vendor advisory, OWASP |
 

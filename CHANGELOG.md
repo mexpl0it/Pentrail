@@ -17,6 +17,12 @@ Changed
 - **`report.html` is the whole report in one file**, the findings' screenshots inline next to
   pentrail's figures. With `--mask`, a terminal screenshot is drawn again from its text with the
   secrets hidden; a browser page, which has no text, is left out.
+- **The HTML report and its figures match the studio's look.** `report --html` now reads like
+  GitHub's Markdown: the system font stack (no web fonts, so the one file still works
+  offline), ink headings over a thin rule with a red one under the title, light code blocks,
+  red links. Severity labels and the severity chart use one scale: Critical filled red, High
+  orange, Medium amber, Low and Info grey. The web figure draws redirects blue, so red stays
+  for errors and findings. Terminal screenshots keep their own colours.
 
 Added
 - **`pentrail gate <rule> <off|ask|allow>`** — the tester's deliberate opt-in for gated

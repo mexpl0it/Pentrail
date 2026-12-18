@@ -5118,10 +5118,10 @@ def cmd_report(args):
 # target, so every text is escaped.
 FIG_DIR = "figures"
 FIG_NAMES = re.compile(r"^(?:attack-path|severity|web-[a-z0-9.-]+)\.svg$")
-FIG_FONT = "'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-FIG_MONO = "'DejaVu Sans Mono', Consolas, monospace"
-FIG_INK, FIG_MUTED, FIG_LINE, FIG_SOFT, FIG_ACCENT = "#1d2330", "#5b6475", "#d9dee7", "#f4f6fa", "#1f4e8c"
-SEV_COLOUR = {"Critical": "#7b1fa2", "High": "#c62828", "Medium": "#ef6c00", "Low": "#2e7d32", "Info": "#546e7a"}
+FIG_FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"
+FIG_MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', 'DejaVu Sans Mono', monospace"
+FIG_INK, FIG_MUTED, FIG_LINE, FIG_SOFT, FIG_ACCENT = "#1f2328", "#59636e", "#d1d9e0", "#f6f8fa", "#cf222e"
+SEV_COLOUR = {"Critical": "#d1242f", "High": "#bc4c00", "Medium": "#9a6700", "Low": "#59636e", "Info": "#8c959f"}
 STAGES = ("Reconnaissance", "Initial access", "Privilege escalation", "Lateral movement")
 _FIG_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
@@ -5376,7 +5376,7 @@ def fig_attack_path(rows, pivots, more=0):
     defs = _arrow_marker("ap-step", FIG_MUTED) + _arrow_marker("ap-pivot", FIG_ACCENT)
     return _svg(W, H, curves + body, "Attack path: " + " -> ".join(r["host"] for r in rows), defs)
 
-_STATUS_COLOUR = ((200, 300, "#2e7d32"), (300, 400, FIG_ACCENT), (400, 500, "#b26a00"), (500, 600, "#c62828"))
+_STATUS_COLOUR = ((200, 300, "#1a7f37"), (300, 400, "#0969da"), (400, 500, "#9a6700"), (500, 600, "#d1242f"))
 
 def web_sites(st, fs):
     """The web paths pentrail recorded, per site: {origin: {path: (status, [(badge, colour)])}};
@@ -6512,29 +6512,32 @@ def browser_save(d, run, url, ev, base, start, by, why, args):
 # --- export: Markdown -> styled HTML (print it, or let a converter make the PDF) -------
 REPORT_CSS = """
 @page { size: A4; margin: 18mm 16mm; }
-:root { --ink:#1d2330; --muted:#5b6475; --line:#d9dee7; --accent:#1f4e8c; --bg:#ffffff; --soft:#f4f6fa; }
+:root { --ink:#1f2328; --muted:#59636e; --line:#d1d9e0; --accent:#cf222e; --bg:#ffffff; --soft:#f6f8fa; }
 * { box-sizing: border-box; }
-body { font: 10.5pt/1.55 "Segoe UI", "Helvetica Neue", Arial, sans-serif; color: var(--ink);
-       background: var(--bg); max-width: 900px; margin: 0 auto; padding: 32px 24px; }
-h1 { font-size: 24pt; color: var(--accent); margin: 0 0 6px; }
-h2 { font-size: 15pt; color: var(--accent); border-bottom: 2px solid var(--accent);
-     padding-bottom: 4px; margin-top: 34px; page-break-after: avoid; }
-h3 { font-size: 12.5pt; margin-top: 24px; page-break-after: avoid; }
+body { font: 10.5pt/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+       color: var(--ink); background: var(--bg); max-width: 900px; margin: 0 auto; padding: 32px 24px; }
+h1, h2, h3, h4 { font-weight: 600; line-height: 1.25; page-break-after: avoid; }
+h1 { font-size: 22pt; letter-spacing: -0.01em; margin: 0 0 16px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+body > h1:first-of-type { border-bottom: 3px solid var(--accent); }
+h2 { font-size: 15pt; margin-top: 34px; padding-bottom: 5px; border-bottom: 1px solid var(--line); }
+h3 { font-size: 12.5pt; margin-top: 24px; }
 h4 { font-size: 11pt; margin-top: 18px; color: var(--muted); }
+a { color: var(--accent); text-decoration: none; }
 table { border-collapse: collapse; width: 100%; margin: 10px 0 16px; font-size: 9.5pt; }
-th, td { border: 1px solid var(--line); padding: 5px 8px; text-align: left; vertical-align: top; }
-th { background: var(--soft); }
-code { font: 9pt/1.4 "DejaVu Sans Mono", Consolas, monospace; background: var(--soft);
-       padding: 1px 4px; border-radius: 3px; word-break: break-all; }
-pre { background: #10151f; color: #e6e9ef; padding: 10px 12px; border-radius: 6px;
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+th { background: var(--soft); font-weight: 600; }
+code { font: 9pt/1.4 ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace;
+       background: rgba(129,139,152,.12); padding: .15em .4em; border-radius: 6px; word-break: break-all; }
+pre { background: var(--soft); color: var(--ink); border: 1px solid var(--line); padding: 12px 14px; border-radius: 6px;
       overflow-x: auto; white-space: pre-wrap; page-break-inside: avoid; }
 pre code { background: none; color: inherit; padding: 0; }
-img { max-width: 100%; border: 1px solid var(--line); border-radius: 4px; }
+img { max-width: 100%; border: 1px solid var(--line); border-radius: 6px; }
 sub { color: var(--muted); }
-.sev { display: inline-block; padding: 1px 8px; border-radius: 10px; color: #fff; font-weight: 600; font-size: 9pt; }
-.sev-critical { background:#7b1fa2; } .sev-high { background:#c62828; } .sev-medium { background:#ef6c00; }
-.sev-low { background:#2e7d32; } .sev-info { background:#546e7a; }
-.cover { border-bottom: 1px solid var(--line); margin-bottom: 20px; padding-bottom: 12px; }
+.sev { display: inline-block; padding: 0 7px; border-radius: 2em; border: 1px solid rgba(31,35,40,.12);
+       font-weight: 500; font-size: 9pt; line-height: 1.6; }
+.sev-critical { background:#d1242f; color:#fff; border-color:#d1242f; } .sev-high { background:#fff1e5; color:#bc4c00; }
+.sev-medium { background:#fff8c5; color:#9a6700; } .sev-low { background:#f6f8fa; color:#424a53; }
+.sev-info { background:#f6f8fa; color:#59636e; }
 figure.fig { margin: 14px 0 22px; page-break-inside: avoid; }
 figure.fig svg, figure.fig img { display: block; max-width: 100%; height: auto; border: 0; }
 figure.fig figcaption { color: var(--muted); font-size: 9pt; margin-top: 6px; }

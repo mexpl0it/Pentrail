@@ -955,6 +955,28 @@ class TestCommands(unittest.TestCase):
         run("report", "--mask")
         self.assertNotIn("Winter2024!", (figs / "attack-path.svg").read_text())
 
+
+    def test_report_html_is_offline_in_the_studio_style(self):
+        sb = self.sb
+        run = lambda *a: sb.run(*a, check=True, cwd=sb.project)
+        for sev in ("Critical", "High", "Medium", "Low", "Info"):
+            run("finding", f"{sev} example", "-s", sev)
+        run("report", "--html")
+        html = (sb.project / "5-report" / "report.html").read_text()
+        style = "".join(re.findall(r"<style[^>]*>(.*?)</style>", html, re.S))
+        self.assertNotIn("://", style + "".join(re.findall(r"<link[^>]*>", html)),
+                         "the report needs no network: no web fonts, no remote CSS")
+        self.assertIn("-apple-system", style, "GitHub's system font stack")
+        self.assertIn("#cf222e", style, "the studio's red accent")
+        self.assertNotIn("#10151f", style, "code blocks are light, as on GitHub")
+        labels = {"critical": "#d1242f", "high": "#bc4c00", "medium": "#9a6700", "low": "#424a53", "info": "#59636e"}
+        for sev, colour in labels.items():                     # the labels use the studio's scale
+            self.assertRegex(style, rf"\.sev-{sev}\s*\{{[^}}]*{colour}")
+        want = {"Critical": "#d1242f", "High": "#bc4c00", "Medium": "#9a6700", "Low": "#59636e", "Info": "#8c959f"}
+        self.assertEqual(load_module(sb.home).SEV_COLOUR, want)
+        bars = (sb.project / "5-report" / "figures" / "severity.svg").read_text()
+        for colour in want.values():
+            self.assertIn(f'fill="{colour}"', bars)
     def test_shot_draws_the_terminal_and_redraw_marks_it_later(self):
         sb = self.sb
         ev = sb.project / "1-enum" / "evidence"

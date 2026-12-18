@@ -76,8 +76,13 @@ Skipped: whatweb (#9, your capture 10:14), nmap -sV (#2)
 ## 4. Run
 
 ```bash
-pentrail shot -q --by pete --why "users and shares via a null session" -l smb-null -- enum4linux-ng -A 10.10.10.5
+pentrail shot -q --by pete --why "round 3: users and shares via a null session" -l smb-null -- enum4linux-ng -A 10.10.10.5
 ```
+
+- Every `--why` of the round starts with `round <n>: `, the number from the round's note.
+  Number on from your last round in `pentrail runs` (round 1 only when it lists none of yours),
+  also in a new session.
+  `pentrail runs` lists the round as one line with its ids; `runs -v` shows each step.
 
 - Exit 3: blocked. Stop that step, report it, go on with the rest.
 - Never more than the round that was approved. A new idea mid-round goes in the next one.
@@ -93,7 +98,8 @@ the record:
 ## 6. Summarise, re-plan, stop
 
 Close the round with the summary from CLAUDE.md, including
-`Again: pentrail runbook --by pete --ids <the ids of this round>`. Then `pentrail next <host> --json`
+`Again: pentrail runbook --by pete --ids <the ids of this round>` (`pentrail runs` lists them).
+Then `pentrail next <host> --json`
 again. Stop and hand over when every playbook and coverage step is done (or skipped with a
 note), `vuln-triage` has enough confirmed candidates, or the next useful step is `ask`,
 `deny` or exploitation. Give the open leads, the gaps, and your proposed next move.

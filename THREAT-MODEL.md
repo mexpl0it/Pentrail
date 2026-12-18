@@ -87,7 +87,7 @@ PeTe reads; a shared project folder.
 *Mitigation:* the project folder is mode 700. Your own secrets (`pentrail redact add`) are
 stored as hashes and scrubbed before anything is saved or parsed. `mask_secrets` replaces
 stored credentials and password arguments with `[secret]` in every JSON output, the brief,
-`trace` and `runbook`. PeTe's settings deny reading `state.json`, `loot/` and the browser
+`trace`, `runs`, `status` and `runbook`. PeTe's settings deny reading `state.json`, `loot/` and the browser
 profile; the guardrail and `shot` stop it through the shell or inside a shot too, by name,
 by a path that resolves there or by a glob, and `show` masks stored credentials for an
 assistant. A recursive reader (`grep -r`, `rg`, `ag`, `ack`, `find`, `tar`, `zip`, `rsync`,

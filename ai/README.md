@@ -66,6 +66,7 @@ changes nothing, `pete update` replaces only what it installed (your edits are k
 | You want to know | Run |
 |---|---|
 | what PeTe ran, and why | `pentrail trace --by pete` |
+| its rounds, step by step, next to yours | `pentrail runs -v` |
 | the output of one of its commands | `pentrail show <id>` |
 | its round plans, approvals, dead ends | `pentrail notes <host>`, `pentrail log` |
 | everything it did, as a script to run again | `pentrail runbook --by pete [-H host] [--ids ...]` |

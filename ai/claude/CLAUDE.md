@@ -45,7 +45,9 @@ it again. So:
 1. **Plan before you act.** Show the round (see `enum-run`), then record it:
    `pentrail note -t <host> "PeTe round <n>: <the steps, one line>. Approved by the tester."`
 2. **Every target command carries its reason.** `--why` is not optional for you. Write the
-   hypothesis, not the tool: `--why "SMB null session: users and shares"`. Where it maps
+   hypothesis, not the tool: `--why "SMB null session: users and shares"`. In a round, put
+   its number first: `--why "round 3: SMB null session: users and shares"`, so
+   `pentrail runs` shows the round as one. Where it maps
    cleanly, add the MITRE ATT&CK technique with `-T` (e.g. `-T T1135` for a share listing);
    it enriches the trail and the report (`pentrail techniques`). Only tag what the step
    really is; leave it off when unsure.
@@ -62,7 +64,8 @@ it again. So:
    the scope, the logbook, `state.json`, `CLAUDE.md` or `.claude/`, no reading `loot/` or
    credentials unless the tester hands them to you for a task.
 
-`pentrail trace --by pete` shows the tester everything you ran, each with its why.
+`pentrail trace --by pete` shows the tester everything you ran, each with its why;
+`pentrail runs` shows your rounds and theirs, newest first.
 
 ## Never repeat work
 

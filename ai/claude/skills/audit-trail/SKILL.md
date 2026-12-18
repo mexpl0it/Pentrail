@@ -13,7 +13,7 @@ record stays in the project.
 
 | What | How | Where it ends up |
 |---|---|---|
-| a command against a target | `pentrail shot -q --by pete --why "..." -l <label> -- <cmd>` | evidence file, `trace`, logbook (`(by pete)`, `why:`), phase doc |
+| a command against a target | `pentrail shot -q --by pete --why "round n: ..." -l <label> -- <cmd>` | evidence file, `trace`, logbook (`(by pete)`, `why:`), phase doc |
 | the plan of a round, the approval | `pentrail note -t <host> "PeTe round n: ... Approved."` | notes.md, enum.md, logbook |
 | a lead | `pentrail vector add "<lead> (#id)" -t <type>` | leads, enum.md |
 | a dead end | `pentrail note -t <host> "<step>: nothing, <why> (#id)"` | notes.md |
@@ -37,6 +37,7 @@ the id.
 ```bash
 pentrail trace --by pete            # everything you ran, with why, exit code, output file
 pentrail trace --by pete --json     # the same for a script (credentials masked)
+pentrail runs -v                    # your rounds and the tester's, step by step, newest first
 pentrail show <id>                  # the output of one command
 pentrail log 50                     # the logbook: shots, notes, leads, blocks, by whom
 pentrail notes <host>               # your round plans and dead ends next to theirs

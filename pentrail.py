@@ -1919,9 +1919,31 @@ def project_summary(d, loglines=6):
     def lab(s):
         return f"{DIM}{s:<6}{N}"
     vpn = f"{G}up{N}" if vpn_running() else f"{DIM}down{N}"
-    rows = [f"{lab('target')}  {st.get('target') or '-':<17} {lab('phase')}  {st.get('phase') or '-':<9} {DIM}VPN{N} {vpn}",
-            f"{lab('scope')}  " + (f"{sc.summary()}{dot}{DIM}guard{N} {guard_mode()}" if sc.defined
-                                   else f"{Y}not set{N}  {DIM}pentrail scope add <host>{N}")]
+    rows = []
+    halt = st.get("halted")
+    if halt:                                   # the kill switch is on: say so before anything else
+        h = halt if isinstance(halt, dict) else {}
+        at, why = (h.get("at") or "")[11:16], mask_secrets(h.get("reason") or "", st)
+        rows.append(f"{R}{BOLD}HALTED{N}" + (f" since {at}" if at else "") + f" by {h.get('by') or 'you'}"
+                    + (f"{dot}{why}" if why else "") + f"{dot}{DIM}pentrail panic --clear{N}")
+    rows += [f"{lab('target')}  {st.get('target') or '-':<17} {lab('phase')}  {st.get('phase') or '-':<9} {DIM}VPN{N} {vpn}",
+             f"{lab('scope')}  " + (f"{sc.summary()}{dot}{DIM}guard{N} {guard_mode()}" if sc.defined
+                                    else f"{Y}not set{N}  {DIM}pentrail scope add <host>{N}")]
+    rules = dict(RULE_DEFAULTS, **(pete_rules(d) or {}))      # the gates, in the words of 'pentrail gate'
+    ex = "off" if rules.get("exploitation") == "deny" else rules.get("exploitation", "off")
+    asks = [r for r in GATE_RAISABLE if r != "exploitation" and rules.get(r) == "ask"]
+    allows = [r for r in GATE_RAISABLE if r != "exploitation" and rules.get(r) == "allow"]
+    rows.append(f"{lab('gates')}  exploitation " + (f"{DIM}off{N}" if ex == "off" else f"{Y}{ex}{N}")
+                + (f"{dot}{len(asks)} on ask" if asks else "") + (f"{dot}{Y}allow:{N} {', '.join(allows)}" if allows else ""))
+    now = running_now(d)
+    if now:
+        r = now[0]
+        since = (r.get("since") or "")[11:16]
+        rows.append(f"{lab('now')}  {Y}{mask_secrets(r.get('label') or r.get('prog') or 'a command', st)}{N}"
+                    f"{dot}{_who(r)}" + (f"{dot}since {since}" if since else "")
+                    + (f"{dot}+{len(now) - 1} more  {DIM}pentrail trace{N}" if len(now) > 1 else ""))
+    else:
+        rows.append(f"{lab('now')}  {DIM}nothing running{N}")
     if st.get("facts", {}).get("domain"):
         rows.append(f"{lab('domain')}  {st['facts']['domain']}")
     if st.get("focus"):
@@ -2240,7 +2262,7 @@ def cmd_vector(args):
     verb = (args.action or "").lower()
     rest = list(args.rest or [])
     if not verb or verb not in ("add", "rm", "del", "remove", *VALID_STATUS) and not verb.isdigit():
-        return _list_vectors(st, verb or None)
+        return _list_vectors(st, verb or None, getattr(args, "status", None))
     if verb.isdigit() and rest and rest[0] in VALID_STATUS:      # 'vector 3 working'
         verb, rest = rest[0], [verb]
     if verb == "add":
@@ -2268,7 +2290,7 @@ def cmd_vector(args):
         ok(f"#{pid} set to {verb}")
     save_state(d, st)
 
-def _list_vectors(st, want=None):
+def _list_vectors(st, want=None, status=None):
     paths = st["vectors"]
     if not paths:
         info("No attack vectors yet. They appear from 'pentrail capture' / 'pentrail ingest', "
@@ -2280,14 +2302,28 @@ def _list_vectors(st, want=None):
             info(f"No '{want}' attack vectors. Types in use: "
                  + ", ".join(sorted({p.get('type', 'misc') for p in st['vectors']})))
             return
-    for p in sorted(paths, key=lambda p: (STATUS_ORDER.get(p["status"], 1), p["id"])):
-        col = STATUS_COL.get(p["status"], "")
-        host = f" {DIM}[{p['host']}]{N}" if p.get("host") else ""
-        fnd = f" {G}-> {p['finding']}{N}" if p.get("finding") else ""
-        print(f"  {col}#{p['id']:<3} {p['status']:<8}{N} {C}{p.get('type', 'misc'):<11}{N} {p['desc']}{host}{fnd}")
+    if status:
+        paths = [p for p in paths if p["status"] == status]
+        if not paths:
+            info(f"No {status} attack vectors" + (f" of type '{want}'" if want else "") + ".")
+            return
+    # grouped as the studio's Leads board: Open, Working, Dead, Done, each with its count
+    order = list(VALID_STATUS) + sorted({p["status"] for p in paths} - set(VALID_STATUS))
+    first = True
+    for s in order:
+        group = sorted((p for p in paths if p["status"] == s), key=lambda p: p["id"])
+        if not group:
+            continue
+        col = STATUS_COL.get(s, "")
+        print(("" if first else "\n") + f"{col}{BOLD}{s.capitalize()} {len(group)}{N}")
+        first = False
+        for p in group:
+            host = f" {DIM}[{p['host']}]{N}" if p.get("host") else ""
+            fnd = f" {G}-> {p['finding']}{N}" if p.get("finding") else ""
+            print(f"  {col}#{p['id']:<3}{N} {C}{p.get('type', 'misc'):<11}{N} {p['desc']}{host}{fnd}")
     openc = sum(1 for p in paths if p["status"] in ("open", "working"))
-    label = f"'{want}' " if want else ""
-    print(f"\n{B}{len(paths)} {label}attack vectors{N}, {openc} still worth trying. "
+    label = (f"{status} " if status else "") + (f"'{want}' " if want else "")
+    print(f"\n{B}{len(paths)} {label}attack vector{'' if len(paths) == 1 else 's'}{N}, {openc} still worth trying. "
           f"{DIM}Confirmed one? pentrail finding <id>{N}")
 
 # ----------------------------------------------------------------------------- objectives (OPPLAN)
@@ -8145,6 +8181,92 @@ def cmd_trace(args):
     print(f"{DIM}  #id  time  phase  who  source  exit  command  file      output: pentrail show <id>   "
           f"again: pentrail runbook{N}")
 
+
+# --- runs: what ran together, newest first (the studio's Runs view) -----------------------
+# Three kinds, all read from the record: a round of yours ('pentrail round', kept in state with
+# its steps and their outcomes), an assistant's round (its shots whose --why starts
+# 'round <n>: ', the convention 'pentrail round' uses too), and a capture (the commands of one
+# recording). Read-only; command lines and reasons are masked, as in trace.
+_ROUND_WHY = re.compile(r"^round (\d+): ")
+
+def id_spans(ids):
+    """'#3, #5-#7': ids as runs of consecutive numbers."""
+    ids, out, i = sorted(set(ids)), [], 0
+    while i < len(ids):
+        j = i
+        while j + 1 < len(ids) and ids[j + 1] == ids[j] + 1:
+            j += 1
+        out.append(f"#{ids[i]}" + (f"-#{ids[j]}" if j > i else ""))
+        i = j + 1
+    return ", ".join(out)
+
+def collect_runs(st):
+    """Rounds and captures, newest first: [{kind, label, who, ts, hosts, ids, steps, cmds, stopped}]."""
+    runs = []
+    for r in st.get("rounds", []):
+        runs.append({"kind": "round", "label": f"round {r.get('n', '?')}", "who": r.get("by") or "you",
+                     "ts": r.get("ts", ""), "hosts": [r["host"]] if r.get("host") else [],
+                     "ids": list(r.get("ids") or []), "steps": r.get("steps") or [], "cmds": [],
+                     "stopped": bool(r.get("stopped"))})
+    groups, last, seq = {}, {}, {}
+    for c in sorted(st.get("commands", []), key=lambda c: c.get("id", 0)):
+        who, m = _who(c), _ROUND_WHY.match(c.get("why") or "")
+        if m and who != "you":
+            if last.get(who) != m.group(1):     # another number came between: a new round, even
+                last[who] = m.group(1)          # when a new session numbers from 1 again
+                seq[who] = seq.get(who, 0) + 1
+            groups.setdefault(("round", who, m.group(1), seq[who]), []).append(c)
+        elif cmd_source(c) == "capture" and c.get("file"):
+            groups.setdefault(("capture", who, c["file"], 0), []).append(c)
+    for (kind, who, key, _), cs in groups.items():
+        hosts = []
+        for c in cs:
+            hosts += [h for h in c.get("hosts", []) if h not in hosts]
+        label = ("PeTe" if who == "pete" else who) + f" round {key}" if kind == "round" else "capture"
+        runs.append({"kind": kind, "label": label, "who": who, "ts": min(c.get("ts", "") for c in cs),
+                     "hosts": hosts, "ids": [c["id"] for c in cs], "steps": [], "cmds": cs, "stopped": False})
+    return sorted(runs, key=lambda r: r["ts"], reverse=True)
+
+def _run_outcome(r):
+    """'3 ran, 4 by hand' for a round of yours; '2 commands, 1 failed' for the rest."""
+    if r["kind"] == "round" and not r["cmds"]:
+        counts = {}
+        for s in r["steps"]:
+            counts[s.get("outcome") or "?"] = counts.get(s.get("outcome") or "?", 0) + 1
+        parts = ([] if r["ids"] else ["no command ran"]) + [f"{n} {k}" for k, n in counts.items()]
+        return ", ".join(parts + (["stopped"] if r["stopped"] else []))
+    bad = sum(1 for c in r["cmds"] if c.get("rc") not in (0, None))
+    n = len(r["cmds"])
+    return f"{n} command{'' if n == 1 else 's'}" + (f", {bad} failed" if bad else "")
+
+def cmd_runs(args):
+    """Rounds and captures, newest first: what ran together, by whom, and how it went."""
+    d = require_engagement()
+    st = load_state(d)
+    runs = collect_runs(st)
+    if not runs:
+        info("Nothing ran together yet: your rounds (pentrail round), PeTe's rounds and your "
+             "captures show up here. One command at a time: pentrail trace")
+        return
+    dot = f" {DIM}{SYM['dot']}{N} "
+    for r in runs:
+        hosts = (r["hosts"][0] + (f" +{len(r['hosts']) - 1}" if len(r["hosts"]) > 1 else "")) if r["hosts"] else "-"
+        what = f"{C}{r['label']}{N}" + (f"{dot}{r['who']}" if r["kind"] != "round" or not r["cmds"] else "")
+        print(f"  {DIM}{r['ts'][5:16]}{N}  {what}{' ' * max(1, 18 - _vlen(what))}{hosts:<15} "
+              f"{id_spans(r['ids']) or '-':<14} {_run_outcome(r)}")
+        if args.verbose:
+            for s in r["steps"]:
+                print(f"        {s.get('n', ''):>2}. {s.get('title', ''):<22} {s.get('outcome', ''):<18} "
+                      f"{DIM}{mask_secrets(s.get('line', ''), st)}{N}")
+            for c in r["cmds"]:
+                rc = "" if c.get("rc") is None else f"rc {c['rc']}"
+                why = _ROUND_WHY.sub("", c.get("why") or "")
+                print(f"        {C}#{c['id']:<4}{N}{rc:<7}{mask_secrets(c.get('cmd') or '', st, c.get('prog'))}"
+                      + (f"  {DIM}why: {mask_secrets(why, st)}{N}" if why else ""))
+    sep = f"  {SYM['dot']}  "
+    print(f"\n  {DIM}" + sep.join(("newest first", "-v each step", "again: pentrail runbook --ids <ids>",
+                                    "output: pentrail show <id>")) + N)
+
 # ----------------------------------------------------------------------------- graph: the record as a graph
 # The recorded facts already form a graph: a project holds hosts, a host exposes services and
 # web paths, commands run against hosts, leads point at findings, credentials authenticate to
@@ -10545,6 +10667,8 @@ HELP_SECTIONS = [
                             "commands, 1 if not. ffuf/feroxbuster/gobuster/... count as one tool."),
         ("trace [-H host] [-t tool]", "What ran per host: time, phase, who, capture/shot/ingest, output",
                             "file, why, and what runs right now. --by pete|you, --json."),
+        ("runs [-v]",       "Rounds (yours and PeTe's) and captures, newest first: what ran",
+                            "together and how it went. -v: each step or command."),
         ("show <id> [-n lines]", "The recorded output of one command, from its command line on."),
         ("runbook [-H host] [--by who]", "What ran, as a script that runs it again through 'shot':",
                             "a retest, or PeTe's round once more. --ids, --phase, -o file."),
@@ -10635,6 +10759,16 @@ DETAILS = {
          " open attack vectors, the ones you marked 'working', and the last logbook lines.",
          "Nothing is ever lost: every command already writes to disk as it runs."],
         "pentrail resume          # or: pentrail resume blackfield"),
+    "status": ("See the VPN and the project at a glance: halted or not, gates, what runs now.",
+        "pentrail status",
+        ["The VPN (interface, your IP, gateway) and the active project's card: target, phase,",
+         " scope and guard, the PeTe rule gates, what runs right now, what was found, the leads",
+         " and the last logbook lines.",
+         "While pentrail is halted (pentrail panic) the card opens with HALTED: since when, by",
+         " whom, the reason, and how to resume. 'gates' shows the exploitation gate, how many",
+         " other raisable rules are ask, and any that are allow. 'now' is the oldest command in",
+         " flight (yours, PeTe's or your capture's), who runs it and since when; trace lists all."],
+        "pentrail status"),
     "check": ("Find out why the connection or the target is not working.",
         "pentrail check [ip]",
         ["Runs through: duplicate openvpn processes, a tun IP, your internet, the VPN",
@@ -10724,8 +10858,10 @@ DETAILS = {
          " add your own with 'vector add'."],
         "pentrail vectors sqli"),
     "vector": ("Add a way in by hand, change its status, or remove it.",
-        'pentrail vector add "<desc>" [-t <type>]  |  vector <status> <id>  |  vector rm <id>',
-        ["add: creates a vector (auto-numbered id) with an optional type. Types are free",
+        'pentrail vectors [type] [--status s]  |  vector add "<desc>" [-t <type>]  |  vector <status> <id>  |  vector rm <id>',
+        ["vectors lists them grouped by status - Open, Working, Dead, Done, each with its count",
+         " (the studio's Leads board); a type keeps one type, --status one group.",
+         "add: creates a vector (auto-numbered id) with an optional type. Types are free",
          " text; common ones: web sqli lfi rce upload cred smb kernel privesc lateral.",
          "status (open|working|dead|done) is the verb, like 'host own': vector working 3.",
          "rm: delete a wrong or mis-tagged vector by id.",
@@ -10885,6 +11021,16 @@ DETAILS = {
          " --json is for scripts: passwords in command lines are masked.",
          "To run what you see again: 'pentrail runbook' with the same filters."],
         "pentrail trace -H 10.10.10.5   ;   pentrail trace --by pete --sort new   ;   pentrail trace -t nmap --json"),
+    "runs": ("See what ran together - your rounds, PeTe's rounds and your captures - newest first.",
+        "pentrail runs [-v]",
+        ["One line per run: when it started, what it was (round n of yours, PeTe round n,",
+         " capture), the host, the command ids and how it went (3 ran, 4 by hand, stopped;",
+         " or 2 commands, 1 failed). A round of yours comes from 'pentrail round'; PeTe's",
+         " rounds are its shots whose --why starts 'round <n>: '; a capture is what one",
+         " recording holds. -v lists each step with its outcome, or each command with its",
+         " exit code. Command lines are masked, as in trace.",
+         "To run one again: 'pentrail runbook --ids' with its ids."],
+        "pentrail runs   ;   pentrail runs -v"),
     "runbook": ("Turn what ran into a script that runs it again, for a retest or to repeat PeTe's work.",
         "pentrail runbook [-H host] [-t tool] [--by who] [--phase p] [--ids 3,7] [-o file]",
         ["The recorded commands that match (the same filters as trace), oldest first, as a",
@@ -11352,6 +11498,9 @@ def build_parser():
     s.add_argument("--sort", choices=["old", "new"], default="old", help="order within each host: old (oldest first, default) or new (newest first)")
     s.add_argument("--json", action="store_true", help="as JSON (no credentials)")
     s.set_defaults(func=cmd_trace)
+    s = sub.add_parser("runs", help="rounds and captures: what ran together, newest first")
+    s.add_argument("-v", "--verbose", action="store_true", help="each step or command with its outcome")
+    s.set_defaults(func=cmd_runs)
     s = sub.add_parser("graph", help="export the record as a graph (Neo4j/BloodHound/Gephi): JSON, GraphML or Cypher")
     s.add_argument("--format", choices=["json", "graphml", "cypher"], default="json", help="output format (default json)")
     s.add_argument("-o", "--output", help="write to a file instead of stdout")
@@ -11387,6 +11536,7 @@ def build_parser():
     s = sub.add_parser("vector", aliases=["vectors"], help='leads: list | add "<desc>" [-t type] | <status> <id> | rm <id>')
     s.add_argument("action", nargs="?"); s.add_argument("rest", nargs="*")
     s.add_argument("-t", "--type", help="category, e.g. web/sqli/rce/privesc/lateral (any string)")
+    s.add_argument("--status", choices=VALID_STATUS, help="list only the leads with this status")
     s.set_defaults(func=cmd_vector)
     s = sub.add_parser("objective", aliases=["objectives"],
                        help='goals (OPPLAN): list | add "<goal>" [-t host] | <active|blocked|met|open|dropped> <id> | rm <id>')

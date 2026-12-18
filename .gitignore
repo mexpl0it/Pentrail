@@ -1,8 +1,13 @@
 __pycache__/
 *.pyc
 
-# Claude Code settings of your own
+# Claude Code settings, notes and skills of your own for working on pentrail (PeTe's are in ai/)
 .claude/settings.local.json
+/.claude/skills/
+/CLAUDE.md
+
+# git worktrees: one folder per branch you work on at the same time
+/.worktrees/
 
 # Local AI development & test suite for improving PeTe and Pentrail
 # (prompts, evals, regression transcripts, scratch harnesses) - not shipped

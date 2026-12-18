@@ -19,6 +19,15 @@ the AI layer, in `ai/`.
 
 - **No branches named after versions.** Versions are tags (`v1.10.0`) on `main`.
 - **Squash and merge**: one commit per PR, titled in the imperative ("Add pentrail runbook").
+- **A merged branch is used up.** After a squash merge its commits are not on `main`, so a
+  new PR from it (or from a branch cut from it) would carry them again. Start the next change
+  from `main`; `scripts/submit.sh` refuses a branch whose PR was merged.
+- **Several branches at once**: give each its own folder with
+  `git worktree add .worktrees/<topic> -b feat/<topic> main`, and run `scripts/submit.sh`
+  inside it. Each worktree keeps its own prepared message. `git worktree remove` after the merge.
+- **Your own tooling stays local**: Claude Code notes and skills for working on pentrail
+  (`CLAUDE.md`, `.claude/skills/`) and worktrees are in `.gitignore`. PeTe, which pentrail
+  installs into projects, is `ai/` and is tracked.
 - From a fork: sync its `main` with `mexpl0it/Pentrail` first, open the PR against
   `mexpl0it/Pentrail:main`.
 

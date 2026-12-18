@@ -5,6 +5,108 @@ since 1.10.0 (1.0 to 1.9 were point releases). `VERSION` in `pentrail.py` is the
 `ai/VERSION` the release that last changed the AI layer; how a change becomes a release is
 in `CONTRIBUTING.md`.
 
+## Unreleased
+
+Changed
+- **The PeTe rules gained `mitm` and `cracking`, both `deny` by default.** `mitm`
+  (responder, ntlmrelayx, mitm6, bettercap and other capture/relay/poison tools, split out
+  of `exploitation`) only runs after you turn the rule on. `cracking` (hashcat, john,
+  aircrack-ng) stays off and, even when you turn it on, PeTe is told to **surface the hash
+  and ask** rather than crack in place — cracking usually belongs on a GPU box outside
+  pentrail. As before, every attack rule is off until you change it in `0-scope/scope.md`.
+- **`report.html` is the whole report in one file**, the findings' screenshots inline next to
+  pentrail's figures. With `--mask`, a terminal screenshot is drawn again from its text with the
+  secrets hidden; a browser page, which has no text, is left out.
+
+Added
+- **`pentrail gate <rule> <off|ask|allow>`** — the tester's deliberate opt-in for gated
+  work. By default PeTe stops at the finding; `gate` opens a PeTe rule so it may go further on
+  a project you are authorized to exploit, written into `0-scope/scope.md` where you can see
+  and edit it (`off` = deny). Gateable: `exploitation` (run a known exploit, confirm a web
+  finding), `credentialed_enum`, `vuln_scripts`, `browser_login`, `root_commands`. Even with a
+  gate open PeTe stays on the rails — in scope, through `pentrail shot`, asking per command,
+  every step recorded — and it can **never open a gate itself** (`gate` joins `scope`, `config`
+  and `panic` as tester-only in the guardrail, and `gate` refuses with exit 3 when it runs as
+  an actor, wrapped in a `shot` or not). `brute_force`, `password_spraying`, `dos`, `mitm` and
+  `cracking` stay `deny` whatever you pass. A rules block from an older pentrail that lacks a
+  rule gets its line added.
+- **`pentrail round [host]`** runs a round of enumeration without any AI: it takes the
+  per-port steps of `pentrail next` that are not done yet, checks each against the PeTe
+  rules, and runs them one by one through `pentrail shot` on your go — so each is
+  scope-checked, recorded and repeatable. `--skip` leaves steps out, `--go` skips the
+  prompt. An actor cannot drive a round.
+- **`pentrail step`** keeps your own enumeration steps in a project: `step add <port|service|web>
+  "<command with {t}/{url}/{name}>"`. They show up for every matching host in `next --steps`,
+  in PeTe's plan and in `pentrail round`, so you can add a tool and let the harness (or PeTe,
+  within the rules) run it. `step` lists them, `step rm S<id>` removes one.
+- **`pentrail repo scan <path>`** reviews a local repo or folder you own and writes a
+  code-review report to `repo/<name>.md`: files and lines per language, dependency
+  manifests, TODO/FIXME markers, the largest files, and lines that look like a secret
+  (shown by type and location with the value masked, never stored). An Improvements
+  section ranks what to fix (missing tests, README or LICENSE, oversized files, secrets to
+  rotate). Static and read-only - it never runs your code - and it refuses to scan the
+  project's own `loot/` or `.browser/`; scanning a folder that holds a pentrail project skips
+  that project's `state.json`, `loot/` and `.browser/`, and the report is masked like
+  everything else PeTe reads. `pentrail repo list` and `pentrail repo report
+  [name]` show what was scanned. PeTe may run it after your yes and turn the suggestions
+  into patches.
+- **Sorting and filtering on the listings**, mirroring the studio GUI. `pentrail finding`
+  takes `--sort severity|asset|id|status` and `--status <s>` (e.g. list only open findings,
+  ordered by asset). `pentrail trace` takes `--sort old|new` to show the newest command
+  first within each host.
+- **`pentrail graph`** exports everything you recorded as a graph — the project, hosts,
+  services, web paths, leads, findings, credentials and the pivots between hosts — in
+  `--format json` (default), `graphml` (Gephi/yEd) or `cypher` (load into Neo4j). The
+  node/edge names follow the usual knowledge-graph convention (`Host`, `Service`, `Finding`,
+  …; `EXPOSES`, `HAS_VULN`, `LEADS_TO`, `PIVOTS_TO`), so it opens cleanly in Neo4j or a
+  BloodHound-style viewer. Read-only, and every label and property is masked like `trace` and
+  `--json`; it is the terminal twin of the GUI's Explore graph. `-o` never writes over the
+  project's record, scope, secret store or PeTe's settings, and as an actor only inside the
+  project. PeTe may run it.
+- **`pentrail objective`** — record what the engagement should achieve (an OPPLAN-style goal
+  record), not just the steps. `objective add "<goal>" [-t host]`, then move it through
+  `active`, `blocked "<why>"`, `met <F02|#12>`, `open` or `dropped`. Objectives head the
+  report (aims and outcomes) and become `Objective` nodes in `pentrail graph` that `TARGETS`
+  their host. PeTe may propose and advance them; dropping and removing are the tester's
+  (exit 3 for an actor).
+- **MITRE ATT&CK technique tagging.** `pentrail shot -T T1046` (or `--technique`, repeatable)
+  tags a step with an ATT&CK technique id; `pentrail techniques` shows coverage grouped by
+  tactic with the commands behind each. The id is kept on the command record, the report
+  gains an ATT&CK techniques table, and `pentrail graph` adds a `Technique` node with a
+  `USES_TECHNIQUE` edge. A built-in map names common ids and their tactic; unknown ids are
+  still recorded (no network, no bundled database). PeTe may tag its own steps.
+- **`pentrail panic`** — a kill switch. It halts the project first, then stops the pentrail
+  commands in flight together with the tools they run (a shot's scanner, the browser's
+  Firefox) and brings the VPN down: while halted, the scope guard refuses every target command
+  (`shot`, `capture`, `browser`) and the guardrail denies everything PeTe does — both fail
+  closed — until you run `pentrail panic --clear`. Read-only commands (`status`, `trace`,
+  `graph`, `show`) still work so you can see what happened. It is yours, not PeTe's: PeTe can
+  neither set nor clear it (exit 3 as an actor). `-m "<why>"` records the reason.
+- **`pentrail browser [url]`** — log in to an in-scope web app by hand; pentrail keeps the
+  tokens. Firefox runs with a fresh profile inside the project (removed afterwards), driven over
+  WebDriver BiDi: every request a page makes stops at pentrail first, and in strict mode
+  anything out of scope is blocked and listed, as the scope guard does for commands (`--allow`
+  lets a single sign-on page through). JWTs, bearer tokens, auth cookies and tokens in web
+  storage from in-scope hosts become credentials (an assistant only sees them masked) and
+  `loot/tokens.env` (mode 600). A JWT is decoded, never verified, and a weak one becomes a lead.
+  A page that settles is kept as a screenshot. `--headless`, `--for`, `--proxy` (Burp or ZAP).
+- **`{{jwt}}`, `{{bearer}}` and `{{cookie}}` in a `shot`** use the newest kept token for the
+  command's host without showing it: the record, the logbook and the screenshot keep the
+  placeholder. For PeTe this is `credentialed_enum` (ask).
+- **Terminal screenshots drawn by pentrail.** A shot's picture is pentrail's own: the tool's
+  colours, the command at a prompt, a header (project, label, time, who) and the `--why` as its
+  caption; SVG always, PNG with the Terminus console font. `--mark`, `--ok` and `--dim` turn
+  matching lines red, green or grey; long output keeps the start, the marked lines and the end;
+  `shot --redraw <id> --mark …` draws a recorded one again (the text evidence is untouched).
+
+Fixed
+- **A recursive search of the project reached the credential store.** The guardrail already
+  stopped PeTe reading `state.json`, `loot/` and the browser profile by name; `grep -r eyJ .`,
+  `rg password` or `find .` run in the project (or a folder above it) walked into them anyway.
+  Recursive readers (`grep -r`, `rg`, `ag`, `ack`, `find`, `tar`, `zip`, `rsync`, `cp -r`)
+  are now denied when they start at the project or above it; pointing them at a folder
+  without secrets, such as `1-enum/`, still works.
+
 ## 1.10.0
 
 PeTe ships with pentrail and keeps a record you can audit and repeat; a capture is read
@@ -68,6 +170,31 @@ Added
   escalation, lateral movement, with the pivots between hosts), a map of each web site's
   paths with status codes and the findings and leads on them, and the findings by
   severity. Text from a target is escaped; `--mask` hides credentials in them too.
+- **Terminal screenshots drawn by pentrail.** `shot` saves its evidence as a PNG and an SVG
+  of a terminal: the tool's colours, the command at a prompt, a header (project, label,
+  time, who) and `--why` as the caption, with no extra tool (the PNG uses the console
+  font Terminus from `console-setup-linux`; termshot is only the fallback). `--mark`,
+  `--ok` and `--dim` turn lines red, green or grey, long output is cut to the start, the
+  marked lines and the end, and `shot --redraw <id>` marks a recorded command's
+  screenshot afterwards without touching its text. A finding shows the screenshot of
+  the command that found it, and `report.html` carries it inline. `doctor` checks the font.
+- **`pentrail browser [url]`**: log in to an in-scope web app by hand in Firefox (driven
+  over WebDriver BiDi, standard library only). Requests outside the scope are blocked and
+  listed (`--allow` for an SSO page). pentrail keeps the JWTs, bearer tokens and session
+  cookies it sees on in-scope hosts as credentials and in `loot/tokens.env`, decodes JWTs
+  and turns what deserves a look into leads, records the paths the pages call, and takes
+  a screenshot whenever a page settles. `--headless`, `--for`, `--proxy`.
+- **`{{jwt}}`, `{{bearer}}`, `{{cookie}}` in `shot`**: the newest token for the host,
+  filled in only for the run; the record, logbook and screenshot keep the placeholder,
+  and a token the tool prints back (`curl -v`, an echoing API) is shown as its placeholder.
+- PeTe rule `browser_login: ask`; a command with `{{jwt}}` falls under the stricter of
+  its tool's rule and `credentialed_enum`. An assistant cannot pass `--allow` or
+  `--proxy` to the browser. The guardrail and `shot` now also stop an assistant from
+  reading `state.json`, `loot/` or the browser profile, through the shell or inside a
+  shot, by name, by a path that leads there or by a glob (the Read tool was already
+  denied), and `show` masks stored credentials for an assistant.
+- A masked HTML report draws the screenshots it carries again from their text, with the
+  secrets hidden; a browser screenshot has no text and is left out of it.
 - `new --vpn`: start the VPN without asking.
 - Tests (`tests/`, standard library, throwaway `$HOME`, no network, no sudo) and GitHub
   Actions on Python 3.8, 3.10 and 3.13; `scripts/submit.sh` to commit, push, open the pull

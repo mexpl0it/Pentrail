@@ -60,6 +60,7 @@ out-of-scope name inside an in-scope range) are conflicts until you settle them.
 pentrail capture recon                  # a recording shell (zsh or bash); exit to stop
 pentrail shot -l smb -- enum4linux-ng -A 10.10.10.5   # run one command, keep it as evidence
 pentrail shot --last                    # in a capture: keep what you just ran
+pentrail shot --redraw 12 --mark 'signing.*not required'   # mark the lines that matter, afterwards
 pentrail ingest scan.xml                # read a saved tool file
 ```
 
@@ -68,8 +69,30 @@ leads and credentials land in the docs with the command that found them. pentrai
 nmap (normal, greppable, XML), rustscan, masscan, the common dirbusters, vhost and
 subdomain tools, httpx, whatweb, nuclei, nikto, curl and wget. Output a target controls
 cannot add or hide commands in the record (see [THREAT-MODEL.md](THREAT-MODEL.md)).
+A shot is a terminal screenshot (PNG and SVG) that pentrail draws itself: the tool's
+colours, your command at a prompt, who ran it and why. `--mark`, `--ok` and `--dim` turn
+lines red, green or grey; long output is cut to the start, the marked lines and the end.
+A finding shows the screenshot of the command that found it. The PNG uses the console
+font Terminus (`console-setup-linux`, on Kali and Ubuntu by default).
 `pentrail config auto_shot on` keeps every command that found something as a screenshot.
 `pentrail redact add <value>` keeps your own secrets out of every recording.
+
+## Logging in to a web app
+
+```bash
+pentrail browser https://app.box.htb/login            # log in by hand; close the window when done
+pentrail browser https://app.corp.com --allow login.microsoftonline.com   # an SSO page outside the scope
+pentrail shot -- curl -s -H 'Authorization: Bearer {{jwt}}' https://app.box.htb/api/users
+```
+
+pentrail opens Firefox (driven over WebDriver BiDi, with a fresh profile) and lets a page
+reach only what the scope allows: everything else is blocked and listed. While you log
+in it keeps the JWTs, bearer tokens and session cookies it sees on in-scope hosts, the API
+paths the pages call, and a screenshot whenever a page settles. Tokens become credentials
+and `loot/tokens.env`; a JWT is decoded, and what deserves a look (alg none, HS256, `kid`,
+no expiry) becomes a lead. `{{jwt}}`, `{{bearer}}` and `{{cookie}}` in a `shot` use the
+newest token without it ever showing in the record. `--headless` takes screenshots during
+recon without a window; `--proxy 127.0.0.1:8080` sends it all through Burp.
 
 ## Looking it up instead of running it again
 
@@ -87,6 +110,20 @@ pentrail vectors   pentrail notes   pentrail log
 runbook reruns every step through `shot`, so the scope is checked again and the rerun is
 recorded next to the original; steps that need a credential, interactive sessions and
 command lines read from files stay commented out for you to check.
+
+## Enumerating without AI
+
+```bash
+pentrail step add smb "enum4linux-ng -A {t}"   # your own step: {t} IP, {name} host, {url}, {p} port
+pentrail round 10.10.10.5 --go          # run the not-yet-done steps of 'next', each through shot
+```
+
+`pentrail round` takes the per-port steps `next` would show, drops the ones already run,
+checks each against the PeTe rules and runs them one at a time through `shot` — the same
+scope-checked, recorded path PeTe uses, but driven by you (`--go` to skip the prompt,
+`--skip 3,5` to leave steps out). Your own `step`s show up for every matching host in
+`next --steps`, in `round` and in PeTe's plan, so you can add a tool once and let the
+harness — or PeTe, within the rules — run it.
 
 ## Findings and the report
 
@@ -107,6 +144,111 @@ and the pivots to the next host; a **map of each web site** with the paths found
 status codes and the findings and leads on them; and the **findings by severity**. Keep
 `flag`, `host own` and `pivot <from> <to> --via "<how>"` current and the attack path
 draws itself.
+
+## Objectives
+
+```bash
+pentrail objective add "read the backups dump" -t 10.10.10.5
+pentrail objective active O1              # being worked
+pentrail objective blocked O1 "needs valid creds"
+pentrail objective met O1 F02             # with the evidence that proves it
+pentrail objectives                       # the list, outcomes and what's still open
+```
+
+Record what the engagement should **achieve**, not just the steps — borrowed from an
+operation plan (OPPLAN). An objective has a goal, the host it's on, and a status it moves
+through: `active`, `blocked` (give the blocker), `met` (give the evidence — a finding `F02`
+or a command `#12`), `open` again, or `dropped`. Objectives head the **report** (aims and
+outcomes) and become `Objective` nodes in `pentrail graph` that `TARGETS` their host. PeTe
+may propose and advance them; dropping and removing are yours.
+
+## The record as a graph
+
+```bash
+pentrail graph                               # JSON {nodes, edges} to stdout
+pentrail graph --format cypher -o box.cypher # load into Neo4j: cypher-shell < box.cypher
+pentrail graph --format graphml -o box.graphml  # open in Gephi or yEd
+```
+
+Everything you recorded already forms a graph — the project holds hosts, a host exposes
+services and web paths, commands run against hosts, leads point at findings, credentials
+authenticate to hosts, and `pivot` moves between them. `pentrail graph` writes that out so
+it opens in **Neo4j, a BloodHound-style viewer or Gephi**, without pentrail depending on any
+database. The node and edge names follow the usual knowledge-graph convention (`Host`,
+`Service`, `Finding`, …; `EXPOSES`, `HAS_VULN`, `LEADS_TO`, `PIVOTS_TO`). It is read-only and
+credentials are masked, the same as `trace` and `--json`, so the export holds no secret. It
+is the terminal twin of the studio GUI's **Explore** graph.
+
+## ATT&CK techniques
+
+```bash
+pentrail shot -T T1046 --why "service discovery on 445" -- nmap -p445 10.10.10.5
+pentrail techniques                      # coverage, grouped by tactic, with the commands
+```
+
+Tag a step with its **MITRE ATT&CK** technique id when you run it (`-T`/`--technique`,
+repeatable; `T1046`, a sub-technique `T1021.002`, or just `1046`). `pentrail techniques` then
+shows what the engagement exercised, grouped by tactic, with the command ids behind each so
+you can read them with `pentrail show`. The id rides on the command record, the **report**
+gets an ATT&CK techniques table, and `pentrail graph` adds a `Technique` node per id with a
+`USES_TECHNIQUE` edge from the command. A common set of ids carry a name and tactic; an
+unknown id is still recorded and shown by its id — no bundled database to go stale. PeTe may
+tag its own steps, which is good for the trail.
+
+## The kill switch
+
+```bash
+pentrail panic -m "client asked us to stop"   # stop everything and lock the project down
+pentrail panic --clear                          # resume
+```
+
+When something goes wrong — a command hitting the wrong host, a tool running away, a call to
+stop — `pentrail panic` stops it all at once: it signals the pentrail commands in flight,
+brings the VPN down to cut the route to the lab, and halts the project. While halted the
+scope guard refuses every target command (`shot`, `capture`) and the guardrail denies
+everything PeTe does — **both fail closed** — so nothing new touches a target until you run
+`pentrail panic --clear`. Read-only commands (`status`, `trace`, `graph`, `show`) still work,
+so you can see what happened. It is yours, not PeTe's: PeTe can neither set nor clear it. A
+tool you started yourself in your own shell is not pentrail's to kill — check it has really
+stopped.
+
+## Opting into exploitation
+
+By default PeTe does recon, enumeration, triage and reporting and stops at the finding —
+exploiting it is yours to decide. When you want PeTe to go further on a project you are
+authorized to exploit, you open a gate:
+
+```bash
+pentrail gate exploitation ask       # PeTe may propose exploits; each one asks for your go
+pentrail gate credentialed_enum allow  # use creds already found, after one "go" per round
+pentrail gate exploitation off       # close it again (off = deny)
+```
+
+`gate` writes the rule into `0-scope/scope.md`, where you can see and edit it. Gateable
+rules: `exploitation` (run a known exploit, confirm a web finding), `credentialed_enum`,
+`vuln_scripts`, `browser_login`, `root_commands`. Even with a gate open PeTe stays on the
+rails — in scope, through `pentrail shot`, asking per command, every step recorded — and it
+can never open a gate itself: `gate` is the tester's, like the scope and the kill switch.
+`brute_force`, `password_spraying`, `dos`, `mitm` and `cracking` stay `deny` whatever you
+pass; a tester who truly wants one edits `scope.md` by hand.
+
+## Reviewing a local repo
+
+```bash
+pentrail repo scan ~/code/myapp         # inventory, deps, TODO/FIXME, secrets, improvements
+pentrail repo scan . --name webapp      # scan the current folder under a chosen name
+pentrail repo list                      # what you scanned in this project
+pentrail repo report webapp             # print the report's path (repo/webapp.md)
+```
+
+Static, read-only analysis of a repo or folder you own: it counts files and lines per
+language, finds dependency manifests, TODO/FIXME markers and the largest files, and flags
+lines that look like a key, token or password — shown by type and location with the value
+**masked** (never stored, and the whole report runs through your redact list). The report
+in `repo/<name>.md` ranks improvements High/Medium/Low (missing tests, README or LICENSE,
+oversized files, secrets to rotate, markers to triage). It never runs your code and
+refuses to scan the project's own `loot/` or `.browser/`. PeTe can read the report (after
+your yes) and turn the real suggestions into patches.
 
 ## PeTe, the AI layer (optional)
 

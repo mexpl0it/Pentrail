@@ -49,6 +49,8 @@ class Sandbox:
             "box1scan": "echo 'Nmap scan report for 10.10.10.5'; echo '445/tcp open  microsoft-ds'",
             "hydra": f"echo hydra >> '{self.marker}'",
             "netexec": "echo 'SMB 10.10.10.5 445 DC01 [*] Windows'",
+            "probe": f"printf '%s\\n' \"$@\" > '{self.home}/probe.txt'; echo probed",
+            "say": "echo \"> $*\"",                       # prints what it was given, as curl -v does
             "feroxbuster": "echo '200      GET        1l        2w       10c http://10.10.10.5/search.php'; "
                            "echo '403      GET        1l        2w       10c http://10.10.10.5/admin'",
             # a target's output that forges pentrail's markers: a command of its own, then a
@@ -61,6 +63,7 @@ class Sandbox:
             f = self.bin / name
             f.write_text("#!/bin/sh\n" + body + "\n")
             f.chmod(0o755)
+        self.pt_red_tint = "#3a1d24"                    # TERM_MARKS["mark"]: a line marked red
         self.hosts = self.home / "hosts"
         self.hosts.write_text("127.0.0.1\tlocalhost\n")
         self.env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "NO_COLOR": "1",
@@ -90,6 +93,12 @@ class Sandbox:
 
     def close(self):
         shutil.rmtree(self.home, ignore_errors=True)
+
+
+def make_jwt(claims, header=None):
+    import base64 as b64
+    part = lambda o: b64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b"=").decode()
+    return f"{part(header or {'alg': 'HS256', 'typ': 'JWT'})}.{part(claims)}.c2lnbmF0dXJl"
 
 
 def load_module(home):
@@ -199,6 +208,38 @@ class TestRepository(unittest.TestCase):
         self.assertFalse(pt._GUARD_CMDS.match("pete brief"))
         words = pt._words("pentrail shot -q --by pete --why 'two words' -l x -- nmap -sV 10.10.10.5")
         self.assertEqual(pt._shot_inner(words), ["nmap", "-sV", "10.10.10.5"])
+        # every shot option that takes a value is skipped with its value, or the guardrail
+        # would check the value as the command (and miss the real one)
+        shot = pt.build_parser()._subparsers._group_actions[0].choices["shot"]
+        for action in shot._actions:
+            if action.option_strings and action.nargs != 0 and "--last" not in action.option_strings:
+                for opt in action.option_strings:
+                    words = ["pentrail", "shot", opt, "hydra", "nmap", "10.10.10.5"]
+                    self.assertEqual(pt._shot_inner(words), ["nmap", "10.10.10.5"], opt)
+
+    def test_terminal_screenshot_keeps_colours_marks_and_the_lines_that_matter(self):
+        import xml.etree.ElementTree as ET
+        pt, E = self.pt, "\x1b"
+        text = (f"$ nmap 10.10.10.5\n22/tcp {E}[32mopen{E}[0m ssh\nprogress 10%\rprogress 100%\n"
+                f"signing <script>&\n" + "".join(f"noise {i}\n" for i in range(100)) + "done\n")
+        marks = [("mark", re.compile("signing")), ("dim", re.compile("^noise"))]
+        sc = pt.term_screen(text, "box1 · t", "by pete", "why: relay?", marks, keep=20, full="t.txt")
+        rows = ["".join(c for c, _ in cells) for cells, _ in sc["rows"]]
+        kinds = [k for _, k in sc["rows"]]
+        self.assertEqual(rows[:4], ["$ nmap 10.10.10.5", "22/tcp open ssh", "progress 100%", "signing <script>&"])
+        self.assertEqual(next(st for c, st in sc["rows"][1][0] if c == "o")[0], pt.ANSI16[2], "green stays green")
+        self.assertEqual(kinds[3], "mark")
+        self.assertIn("··· 87 line(s) not shown: all of it in t.txt ···", rows)   # 105: 12 + 6 shown
+        self.assertEqual(rows[-1], "done")
+        self.assertLessEqual(len(rows), 21)
+        svg = pt.term_svg(sc)
+        ET.fromstring(svg)
+        self.assertIn("signing &lt;script&gt;&amp;", svg)
+        self.assertIn(pt.TERM_MARKS["mark"][1], svg)
+        png = pt.term_png(sc)
+        if png is not None:                             # with a console font (console-setup)
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertGreater(int.from_bytes(png[16:20], "big"), 600)
 
     def test_only_the_captures_own_markers_count(self):
         pt, key = self.pt, "0123456789abcdef"
@@ -231,6 +272,96 @@ class TestRepository(unittest.TestCase):
         hosts[2]["aliases"].append("dc01.box.htb")                         # a new alias: the index notices
         st["commands"].append({"id": 21, "cmd": "nmap dc01.box.htb", "hosts": []})
         self.assertIn(21, [c["id"] for c in pt._host_cmds(st, "10.10.10.7")])
+
+    def test_jwt_is_read_and_judged_never_verified(self):
+        pt = self.pt
+        tok = make_jwt({"email": "alice@corp.test", "role": "admin"}, {"alg": "HS256", "kid": "k1"})
+        info = pt.jwt_info(tok)
+        self.assertEqual(pt.jwt_who(info), "alice@corp.test")
+        self.assertIn("no expiry", pt.jwt_summary(info))
+        leads = " | ".join(t for t, _ in pt.jwt_leads(info))
+        for part in ("HS256", "'kid'", "without an expiry"):
+            self.assertIn(part, leads)
+        self.assertEqual(pt.jwt_leads(pt.jwt_info("PHPSESSID=abc")), [], "not a JWT: no leads")
+        self.assertIn("alg 'none'", pt.jwt_leads(pt.jwt_info(make_jwt({"sub": "x", "exp": 9e9}, {"alg": "none"})))[0][0])
+
+    def test_websocket_client_speaks_rfc6455(self):
+        import base64 as b64, hashlib, socket, struct, threading
+        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+        got = {}
+        def frame(op, data, fin=True):
+            n = len(data)
+            head = bytes([(0x80 if fin else 0) | op]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack(">H", n)
+                                                           if n < 65536 else bytes([127]) + struct.pack(">Q", n))
+            return head + data
+        def read_frame(c):
+            b0, b1 = c.recv(2, socket.MSG_WAITALL)
+            n = b1 & 0x7F
+            n = struct.unpack(">H", c.recv(2, socket.MSG_WAITALL))[0] if n == 126 else n
+            mask = c.recv(4, socket.MSG_WAITALL)
+            data = c.recv(n, socket.MSG_WAITALL) if n else b""
+            return b0 & 0x0F, bytes(x ^ mask[i % 4] for i, x in enumerate(data)), bool(b1 & 0x80)
+        def serve():
+            c, _ = srv.accept()
+            req = b""
+            while b"\r\n\r\n" not in req:
+                req += c.recv(1024)
+            key = [l.split(b": ")[1] for l in req.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
+            acc = b64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+            c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      b"Sec-WebSocket-Accept: " + acc + b"\r\n\r\n")
+            got["hello"] = read_frame(c)
+            c.sendall(frame(9, b"hi") + frame(1, b"x" * 70000) + frame(1, b"one ", fin=False) + frame(0, b"two"))
+            got["pong"] = read_frame(c)
+            c.sendall(frame(8, b""))
+            c.close()
+        t = threading.Thread(target=serve, daemon=True); t.start()
+        ws = self.pt.WebSocket(f"ws://127.0.0.1:{srv.getsockname()[1]}/session")
+        ws.send('{"id": 1}')
+        self.assertEqual(ws.recv(5), "x" * 70000, "a 64-bit length, after answering a ping")
+        self.assertEqual(ws.recv(5), "one two", "a message in two frames")
+        with self.assertRaises(EOFError):
+            ws.recv(5)
+        ws.close()
+        t.join(5)
+        self.assertEqual(got["hello"], (1, b'{"id": 1}', True), "client frames are masked text")
+        self.assertEqual(got["pong"][:2], (10, b"hi"))
+        srv.close()
+
+    def test_review_fixes_in_pure_functions(self):
+        import struct, zlib
+        pt = self.pt
+        # one escape pattern: titles, charsets and private modes leave the text the parsers read
+        self.assertEqual(pt.clean_terminal("\x1b]0;user@host: ~\x07open 80/tcp\x1b(B\x1b[m done\x1b[>4;1m\x1b="),
+                         "open 80/tcp done")
+        # odd JWT claims never crash a browser session
+        for claims in ({"role": 1}, {"exp": 1733000000000, "iat": 1}, {"exp": True}, {"roles": ["a", 2]}):
+            self.assertIsInstance(pt.jwt_summary(pt.jwt_info(make_jwt(claims))), str, claims)
+        # a {{jwt}} on a tool with its own rule: the stricter decides
+        rules = {"vuln_scripts": "allow", "credentialed_enum": "ask"}
+        self.assertEqual(pt.pete_rule_for("nuclei -H 'Authorization: Bearer {{jwt}}' -u https://a.b", rules),
+                         ("credentialed_enum", "ask"))
+        self.assertEqual(pt.pete_rule_for("hydra -l x {{jwt}} ssh://a"), ("brute_force", "deny"))
+        # URLs keep no token
+        self.assertEqual(pt.url_clean("https://a.b/cb?code=abc&state=1&access_token=xyz"),
+                         "https://a.b/cb?code=[secret]&state=1&access_token=[secret]")
+        # a long "not shown" row and a huge line stay inside the picture, and stay quick
+        big = "\n".join(f"line {i}" for i in range(200000)) + "\n" + "A" * 300000
+        t = time.time()
+        sc = pt.term_screen(big, "t", "", "", (), full="x" * 150 + ".txt")
+        png = pt.term_png(sc)
+        self.assertLess(time.time() - t, 10, "rendering is bounded")
+        self.assertLessEqual(max(len(c) for c, _ in sc["rows"]), pt.TERM_COLS)
+        self.assertLessEqual(len(sc["rows"]), pt.TERM_ROWS + 6)
+        if png:                                         # every pixel row is exactly the image's width
+            w, h = struct.unpack(">II", png[16:24])
+            data, pos = b"", 8
+            while pos < len(png):
+                n = struct.unpack(">I", png[pos:pos + 4])[0]
+                if png[pos + 4:pos + 8] == b"IDAT":
+                    data += png[pos + 8:pos + 8 + n]
+                pos += 12 + n
+            self.assertEqual(len(zlib.decompress(data)), h * (w * 4 + 1))
 
     def test_tun_devices_are_parsed(self):
         pt = self.pt
@@ -297,6 +428,366 @@ class TestCommands(unittest.TestCase):
         self.assertEqual(self.sb.run("scope", "check", "nmap", "8.8.8.8").returncode, 3)
         self.assertEqual(self.sb.run("scope", "check", "ls", "-la").returncode, 2)
 
+    def test_repo_scan_reports_and_masks_secrets(self):
+        sb = self.sb
+        src = sb.home / "sampleapp" / "src"
+        src.mkdir(parents=True)
+        (src / "app.py").write_text("# TODO: validate input\nAPI_KEY = \"AKIAIOSFODNN7EXAMPLE\"\n")
+        (sb.home / "sampleapp" / "requirements.txt").write_text("flask\n")
+        p = sb.run("repo", "scan", str(sb.home / "sampleapp"), "--name", "sampleapp",
+                   check=True, cwd=sb.project)
+        self.assertIn("Scanned sampleapp", p.stdout)
+        repos = sb.state()["repos"]
+        self.assertEqual([r["name"] for r in repos], ["sampleapp"])
+        self.assertEqual(repos[0]["secrets"], 1)
+        report = (sb.project / "repo" / "sampleapp.md").read_text()
+        self.assertIn("AWS access key id", report)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", report)   # the value is masked, never written
+        self.assertIn("Add automated tests", report)
+        self.assertIn("requirements.txt", report)
+        self.assertEqual(sb.run("repo", "report", "sampleapp", check=True).stdout.strip(),
+                         str(sb.project / "repo" / "sampleapp.md"))
+
+    def test_repo_scan_refuses_the_secret_store(self):
+        sb = self.sb
+        (sb.project / "loot").mkdir(exist_ok=True)
+        p = sb.run("repo", "scan", str(sb.project / "loot"), cwd=sb.project)
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("BLOCKED", p.stdout + p.stderr)
+
+    def test_graph_exports_the_record_in_three_formats(self):
+        import xml.dom.minidom
+        sb = self.sb
+        sb.run("host", "add", "10.10.10.5", "box1", check=True, cwd=sb.project)
+        sb.run("vector", "add", "guest reads backups", "-t", "smb", check=True, cwd=sb.project)
+        sb.run("finding", "SQL injection", "-s", "high", check=True, cwd=sb.project)
+        data = json.loads(sb.run("graph", check=True, cwd=sb.project).stdout)
+        kinds = {n["kind"] for n in data["nodes"]}
+        self.assertIn("Host", kinds)
+        self.assertIn("Finding", kinds)
+        self.assertIn("Entrypoint", kinds)                 # a lead
+        self.assertTrue(any(n["id"] == "host:10.10.10.5" for n in data["nodes"]))
+        self.assertIn("HAS_VULN", {e["kind"] for e in data["edges"]})
+        cy = sb.run("graph", "--format", "cypher", check=True, cwd=sb.project).stdout
+        self.assertIn("MERGE (n:Host {id: 'host:10.10.10.5'})", cy)
+        self.assertIn("]->(b);", cy)                        # at least one relationship
+        out = sb.home / "g.graphml"
+        sb.run("graph", "--format", "graphml", "-o", str(out), check=True, cwd=sb.project)
+        xml.dom.minidom.parseString(out.read_text())        # raises if malformed XML
+
+    def test_graph_masks_credentials(self):
+        sb = self.sb
+        sb.run("cred", "add", "admin:SuperSecret123", check=True, cwd=sb.project)
+        out = sb.run("graph", check=True, cwd=sb.project).stdout
+        self.assertIn("Credential", out)
+        self.assertNotIn("SuperSecret123", out)             # the secret is masked in the export
+
+    def test_panic_halts_everything_and_clears(self):
+        sb = self.sb
+        p = sb.run("panic", "-m", "stop now", check=True, cwd=sb.project)
+        self.assertIn("halt", p.stdout.lower())
+        self.assertTrue(sb.state()["halted"])
+        b = sb.run("shot", "-q", "-l", "enum", "--", "echo", "hi", cwd=sb.project)
+        self.assertEqual(b.returncode, 3)                   # a command is blocked while halted
+        self.assertIn("halted", (b.stdout + b.stderr).lower())
+        self.assertIn("deny", json.dumps(sb.hook("nmap 10.10.10.5")))   # and so is all of PeTe
+        sb.run("trace", check=True, cwd=sb.project)         # read-only still works
+        sb.run("panic", "--clear", check=True, cwd=sb.project)
+        self.assertFalse(sb.state()["halted"])
+        ok = sb.run("shot", "-q", "-l", "enum", "--", "echo", "hi", cwd=sb.project)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)   # work runs again after clear
+
+    def test_panic_is_the_testers_not_petes(self):
+        sb = self.sb
+        self.assertIn("deny", json.dumps(sb.hook("pentrail panic")))        # PeTe may not hit it
+        self.assertIn("deny", json.dumps(sb.hook("pentrail panic --clear")))  # nor clear it
+
+    def _scope_md(self, sb):
+        return (sb.project / "0-scope" / "scope.md").read_text()
+
+    def test_gate_opens_and_closes_exploitation(self):
+        sb = self.sb
+        sb.run("gate", "exploitation", "ask", check=True, cwd=sb.project)   # creates the rules block
+        self.assertIn("- exploitation: ask", self._scope_md(sb))
+        sb.run("gate", "exploitation", "off", check=True, cwd=sb.project)   # off = deny
+        self.assertIn("- exploitation: deny", self._scope_md(sb))
+
+    def test_gate_refuses_hard_denied_rules(self):
+        sb = self.sb
+        r = sb.run("gate", "brute_force", "allow", cwd=sb.project)
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("brute_force: allow", self._scope_md(sb))
+
+    def test_gate_rejects_unknown_rule_and_value(self):
+        sb = self.sb
+        self.assertEqual(sb.run("gate", "nope", "ask", cwd=sb.project).returncode, 1)
+        self.assertEqual(sb.run("gate", "exploitation", "maybe", cwd=sb.project).returncode, 1)
+
+    def test_gate_is_the_testers_not_petes(self):
+        sb = self.sb
+        self.assertIn("deny", json.dumps(sb.hook("pentrail gate exploitation ask")))
+
+    def test_gated_exploitation_asks_once_opened(self):
+        sb = self.sb
+        shot = "pentrail shot -q --by pete -l x -- sqlmap -u http://10.10.10.5/a"
+        self.assertIn("deny", json.dumps(sb.hook(shot)))                    # closed by default
+        sb.run("gate", "exploitation", "ask", check=True, cwd=sb.project)
+        hook = sb.hook(shot)
+        self.assertEqual(hook["hookSpecificOutput"]["permissionDecision"], "ask")
+
+    def test_brute_force_stays_denied_after_gate(self):
+        sb = self.sb
+        sb.run("gate", "exploitation", "allow", check=True, cwd=sb.project)
+        hook = sb.hook("pentrail shot -q --by pete -l h -- hydra -l root -P w.txt ssh://10.10.10.5")
+        self.assertIn("brute_force: deny", json.dumps(hook))
+
+    def test_gate_halted_still_blocks_exploitation(self):
+        sb = self.sb
+        sb.run("gate", "exploitation", "allow", check=True, cwd=sb.project)
+        sb.run("panic", "-m", "stop", check=True, cwd=sb.project)
+        hook = sb.hook("pentrail shot -q --by pete -l x -- sqlmap -u http://10.10.10.5/a")
+        self.assertEqual(hook["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("halted", json.dumps(hook).lower())
+
+    # --- review fixes: the guardrail's own switches stay the tester's -------------------
+    def test_actor_cannot_open_a_gate_or_hit_panic(self):
+        sb = self.sb
+        pete = {"PENTRAIL_ACTOR": "pete"}
+        hook = sb.hook("pentrail shot -q --by pete -l x -- pentrail gate exploitation allow")
+        self.assertEqual(hook.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+        p = sb.run("shot", "-q", "-l", "x", "--", "pentrail", "gate", "exploitation", "allow", env=pete, cwd=sb.project)
+        self.assertEqual(p.returncode, 3)
+        self.assertEqual(sb.run("gate", "exploitation", "allow", env=pete, cwd=sb.project).returncode, 3)
+        self.assertNotIn("exploitation: allow", self._scope_md(sb))
+        self.assertEqual(sb.run("panic", env=pete, cwd=sb.project).returncode, 3)
+        self.assertFalse(sb.state().get("halted"))
+
+    def test_gate_adds_a_rule_line_an_old_block_lacks(self):
+        sb = self.sb
+        scope = sb.project / "0-scope" / "scope.md"
+        scope.write_text(scope.read_text() + "\n<!-- pentrail:rules -->\n### PeTe rules (AI assistant)\n"
+                         "- exploitation: deny - old block\n<!-- pentrail:end rules -->\n")
+        sb.run("gate", "browser_login", "allow", check=True, cwd=sb.project)
+        self.assertIn("- browser_login: allow", self._scope_md(sb))
+
+    def test_graph_output_refuses_protected_paths(self):
+        sb = self.sb
+        before = (sb.project / "state.json").read_text()
+        self.assertNotEqual(sb.run("graph", "-o", "state.json", cwd=sb.project).returncode, 0)
+        self.assertEqual((sb.project / "state.json").read_text(), before)
+        claude = sb.project / ".claude"
+        claude.mkdir(exist_ok=True)
+        (claude / "settings.json").write_text('{"keep": true}')
+        p = sb.run("graph", "-o", ".claude/settings.json", env={"PENTRAIL_ACTOR": "pete"}, cwd=sb.project)
+        self.assertEqual(p.returncode, 3)
+        self.assertEqual((claude / "settings.json").read_text(), '{"keep": true}')
+        sb.run("graph", "-o", "graph.json", check=True, cwd=sb.project)   # an ordinary path still works
+        self.assertTrue((sb.project / "graph.json").exists())
+
+    def test_objective_removing_and_dropping_are_the_testers(self):
+        sb = self.sb
+        sb.run("objective", "add", "read the dump", check=True, cwd=sb.project)
+        for verb in (["objectives", "rm", "1"], ["objectives", "dropped", "1"], ["objective", "remove", "1"]):
+            self.assertEqual(sb.run(*verb, env={"PENTRAIL_ACTOR": "pete"}, cwd=sb.project).returncode, 3, verb)
+        self.assertEqual([(o["id"], o["status"]) for o in sb.state()["objectives"]], [(1, "open")])
+        sb.run("objective", "rm", "1", check=True, cwd=sb.project)          # the tester can
+        self.assertEqual(sb.state()["objectives"], [])
+        allow = json.loads((AI / "claude" / "settings.json").read_text())["permissions"]["allow"]
+        self.assertNotIn("Bash(pentrail objectives *)", allow)
+
+    def test_browser_refuses_while_halted(self):
+        sb = self.sb
+        sb.run("panic", "-m", "stop", check=True, cwd=sb.project)
+        p = sb.run("browser", "http://10.10.10.5/", cwd=sb.project)
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("halted", (p.stdout + p.stderr).lower())
+
+    def test_panic_sets_the_halt_before_the_vpn_goes_down(self):
+        import argparse
+        sb = self.sb
+        pt = load_module(sb.home)
+        seen = []
+        pt.vpn_running = lambda: True
+        def stuck_at_sudo():
+            seen.append(pt.load_state(sb.project).get("halted"))
+            raise KeyboardInterrupt                      # the tester gives up at the sudo prompt
+        pt.vpn_down = stuck_at_sudo
+        keep = {k: os.environ.get(k) for k in ("PENTRAIL_PROJECT", "PENTRAIL_ACTOR", "HOME")}
+        os.environ.update(PENTRAIL_PROJECT=str(sb.project), HOME=str(sb.home))   # never a real project
+        os.environ.pop("PENTRAIL_ACTOR", None)
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                pt.cmd_panic(argparse.Namespace(clear=False, reason=["stop"]))
+        finally:
+            for k, v in keep.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertTrue(seen and seen[0], "the halt must be saved before the VPN is touched")
+        self.assertTrue(sb.state()["halted"])
+
+    def test_panic_stops_the_tool_a_shot_is_running(self):
+        sb = self.sb
+        pidf = sb.home / "child.pid"
+        tool = sb.bin / "slowscan"
+        tool.write_text(f"#!/bin/sh\necho $$ > '{pidf}'\nexec sleep 30\n")
+        tool.chmod(0o755)
+        def alive(pid):
+            try:
+                with open(f"/proc/{pid}/stat") as fh:
+                    return fh.read().split(")")[-1].split()[0] != "Z"
+            except OSError:
+                return False
+        shot = subprocess.Popen([sys.executable, str(SCRIPT), "shot", "-q", "-l", "slow", "--", "slowscan", "10.10.10.5"],
+                                env=sb.env, cwd=sb.project, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        child = None
+        try:
+            for _ in range(100):
+                if pidf.exists() and pidf.read_text().strip():
+                    break
+                time.sleep(0.1)
+            child = int(pidf.read_text())
+            time.sleep(0.5)                              # the shot has marked itself as running
+            sb.run("panic", "-m", "stop", check=True, cwd=sb.project)
+            shot.wait(timeout=15)
+            for _ in range(50):
+                if not alive(child):
+                    break
+                time.sleep(0.1)
+            self.assertFalse(alive(child), "panic must stop the tool, not only the shot around it")
+        finally:
+            if shot.poll() is None:
+                shot.kill()
+            if child:
+                with contextlib.suppress(OSError):
+                    os.kill(child, 9)
+
+    def test_graph_masks_free_text(self):
+        sb = self.sb
+        sb.run("cred", "add", "admin:Winter2024!", check=True, cwd=sb.project)
+        sb.run("vector", "add", "creds admin:Winter2024! work on ftp", check=True, cwd=sb.project)
+        sb.run("objective", "add", "log in as admin with Winter2024!", check=True, cwd=sb.project)
+        out = sb.run("graph", check=True, cwd=sb.project).stdout
+        self.assertNotIn("Winter2024!", out)
+
+    def test_graph_reads_legacy_string_creds(self):
+        sb = self.sb
+        f = sb.project / "state.json"
+        st = json.loads(f.read_text())
+        st["creds"] = ["admin:Winter2024!"]
+        f.write_text(json.dumps(st))
+        p = sb.run("graph", cwd=sb.project)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('"Credential"', p.stdout)
+        self.assertNotIn("Winter2024!", p.stdout)
+
+    def test_graph_draws_pivots(self):
+        sb = self.sb
+        sb.run("scope", "add", "10.10.10.7", check=True)
+        sb.run("host", "add", "10.10.10.5", check=True, cwd=sb.project)
+        sb.run("host", "add", "10.10.10.7", check=True, cwd=sb.project)
+        sb.run("pivot", "10.10.10.5", "10.10.10.7", check=True, cwd=sb.project)
+        g = json.loads(sb.run("graph", check=True, cwd=sb.project).stdout)
+        self.assertIn(("host:10.10.10.5", "host:10.10.10.7", "PIVOTS_TO"),
+                      {(e["src"], e["dst"], e["kind"]) for e in g["edges"]})
+
+    def test_hook_denies_recursive_reads_of_the_project(self):
+        sb = self.sb
+        for line in ("grep -r eyJ .", "rg -i password", f"grep -Rn token {sb.project}"):
+            self.assertIn("credential store", json.dumps(sb.hook(line)), line)
+        self.assertNotIn("credential store", json.dumps(sb.hook("grep -r open 1-enum/")))
+
+    def test_repo_scan_of_the_project_skips_the_secret_store(self):
+        sb = self.sb
+        loot = sb.project / "loot"
+        loot.mkdir(exist_ok=True)
+        (loot / "tokens.env").write_text('XXX token="eyJhbGciOi.Zm9vYmFy.c2lnbmF0dXJlMTIz"\npassword="Hunter2Secret"\n')
+        sb.run("repo", "scan", str(sb.project), "--name", "self", check=True, cwd=sb.project)
+        rep = (sb.project / "repo" / "self.md").read_text()
+        self.assertNotIn("loot/", rep)
+        self.assertNotIn("state.json", rep)
+        self.assertNotIn("Hunter2Secret", rep)
+
+    def test_brief_names_exploitation_posture(self):
+        sb = self.sb
+        before = sb.run("pete", "brief", check=True, cwd=sb.project).stdout.lower()
+        self.assertIn("exploitation: deny", before)        # closed by default
+        sb.run("gate", "exploitation", "ask", check=True, cwd=sb.project)
+        after = sb.run("pete", "brief", check=True, cwd=sb.project).stdout.lower()
+        self.assertIn("exploitation: ask", after)          # the brief reflects the opened gate
+
+    def test_attack_technique_tagging(self):
+        sb = self.sb
+        sb.run("shot", "-q", "--why", "service discovery", "-T", "T1046", "-T", "t1135", "-T", "bogus",
+               "-l", "sv", "--", "nmap", "-sV", "10.10.10.5", check=True, cwd=sb.project)
+        cmds = sb.state()["commands"]
+        self.assertEqual(cmds[-1]["techniques"], ["T1046", "T1135"])   # normalised; 'bogus' dropped
+        out = sb.run("techniques", check=True, cwd=sb.project).stdout
+        self.assertIn("Network Service Discovery", out)
+        self.assertIn("Discovery", out)                                # grouped under the tactic
+        data = json.loads(sb.run("techniques", "--json", check=True, cwd=sb.project).stdout)
+        self.assertEqual({d["technique"] for d in data}, {"T1046", "T1135"})
+        g = json.loads(sb.run("graph", check=True, cwd=sb.project).stdout)
+        self.assertIn("Technique", {n["kind"] for n in g["nodes"]})
+        self.assertIn("USES_TECHNIQUE", {e["kind"] for e in g["edges"]})
+        sb.run("report", check=True, cwd=sb.project)
+        rpt = (sb.project / "5-report" / "report.md").read_text()
+        self.assertIn("ATT&CK techniques", rpt)
+        self.assertIn("T1046", rpt)
+        # the guardrail still extracts the real command past -T (the inner cmd is scope-checked)
+        self.assertEqual(sb.hook("pentrail shot -q --by pete -T T1046 -l x -- nmap -sV 10.10.10.5"), {})
+
+    def test_objectives_record_and_outcome(self):
+        sb = self.sb
+        sb.run("host", "add", "10.10.10.5", check=True, cwd=sb.project)      # so the graph has the node to TARGET
+        sb.run("objective", "add", "read the backups dump", "-t", "10.10.10.5", check=True, cwd=sb.project)
+        sb.run("objective", "add", "get a foothold", check=True, cwd=sb.project)
+        sb.run("objective", "blocked", "O2", "needs valid creds", check=True, cwd=sb.project)  # O-prefix id
+        sb.run("objective", "1", "met", "F02", check=True, cwd=sb.project)                      # 'id verb' order
+        objs = {o["id"]: o for o in sb.state()["objectives"]}
+        self.assertEqual(objs[1]["status"], "met")
+        self.assertEqual(objs[1]["evidence"], "F02")
+        self.assertEqual(objs[2]["status"], "blocked")
+        self.assertEqual(objs[2]["blocker"], "needs valid creds")
+        out = sb.run("objectives", check=True, cwd=sb.project).stdout
+        self.assertIn("read the backups dump", out)
+        self.assertIn("1 still open", out)                       # O2 (blocked) counts as still open
+        # objectives head the report and become Objective nodes in the graph
+        sb.run("report", check=True, cwd=sb.project)
+        self.assertIn("read the backups dump", (sb.project / "5-report" / "report.md").read_text())
+        g = json.loads(sb.run("graph", check=True, cwd=sb.project).stdout)
+        self.assertIn("Objective", {n["kind"] for n in g["nodes"]})
+        self.assertIn("TARGETS", {e["kind"] for e in g["edges"]})
+        sb.run("objective", "rm", "1", check=True, cwd=sb.project)
+        self.assertEqual([o["id"] for o in sb.state()["objectives"]], [2])
+
+    def test_step_add_list_rm_and_actor_cannot(self):
+        sb = self.sb
+        p = sb.run("step", "add", "smb", "enum4linux-ng -A {t}", "--why", "users and shares",
+                   check=True, cwd=sb.project)
+        self.assertIn("S1 on smb", p.stdout)
+        self.assertEqual([(s["on"], s["cmd"], s["why"]) for s in sb.state()["steps"]],
+                         [("smb", "enum4linux-ng -A {t}", "users and shares")])
+        self.assertIn("S1", sb.run("step", cwd=sb.project).stdout)
+        self.assertNotEqual(sb.run("step", "add", "http", "curl example.com", cwd=sb.project).returncode, 0,
+                            "a step must carry the host ({t}/{url}/{name})")
+        act = sb.run("step", "add", "smb", "id {t}", env={"PENTRAIL_ACTOR": "pete"}, cwd=sb.project)
+        self.assertEqual(act.returncode, 3, "an actor cannot change the tester's steps")
+        sb.run("step", "rm", "S1", check=True, cwd=sb.project)
+        self.assertEqual(sb.state()["steps"], [])
+
+    def test_round_blocks_actor_and_needs_go(self):
+        sb = self.sb
+        p = sb.run("round", "10.10.10.5", cwd=sb.project)      # no --go, not a terminal
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("--go", p.stdout)
+        self.assertEqual(sb.state().get("commands", []), [], "nothing runs without --go")
+        a = sb.run("round", "10.10.10.5", "--go", env={"PENTRAIL_ACTOR": "pete"}, cwd=sb.project)
+        self.assertEqual(a.returncode, 3)
+        self.assertIn("BLOCKED", a.stdout + a.stderr)
+
     def test_shot_records_why_and_trace_filters_by_actor(self):
         sb = self.sb
         p = sb.run("shot", "-q", "--why", "versions on 22 and 80", "-l", "sv", "--", "nmap", "-sV", "10.10.10.5",
@@ -312,6 +803,31 @@ class TestCommands(unittest.TestCase):
         t = json.loads(sb.run("trace", "--by", "you", "--json", check=True).stdout)
         self.assertEqual([c["by"] for h in t["hosts"] for c in h["commands"]], ["you"])
         self.assertIn("why: versions on 22 and 80", (sb.project / "logbook.md").read_text())
+
+    def test_mitm_and_cracking_rules(self):
+        sb = self.sb
+        # add stand-in attack tools so a shot would have something to run
+        for name in ("responder", "hashcat"):
+            f = sb.bin / name
+            f.write_text(f"#!/bin/sh\necho {name} >> '{sb.marker}'\n")
+            f.chmod(0o755)
+        # mitm: denied by default for an actor, and the tool never runs
+        p = sb.run("shot", "-q", "-l", "r", "--", "responder", "-I", "eth0",
+                   env={"PENTRAIL_ACTOR": "pete"}, cwd=sb.project)
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("PeTe rule mitm: deny", (sb.project / "logbook.md").read_text())
+        self.assertFalse(sb.marker.exists(), "a denied attack tool must not run")
+        # cracking: denied, and the hook tells PeTe to surface the hash instead
+        hook = sb.hook("pentrail shot -q --by pete -l c -- hashcat -m 1000 hash.txt rockyou.txt")
+        out = json.dumps(hook)
+        self.assertIn("cracking", out)
+        self.assertIn("surface the hash", out)
+        # the tester can turn mitm on in scope.md; then the hook no longer denies it
+        scope = sb.project / "0-scope" / "scope.md"
+        scope.write_text(scope.read_text()
+                         + "\n<!-- pentrail:rules -->\n- mitm: allow\n<!-- pentrail:end rules -->\n")
+        hook = sb.hook("pentrail shot -q --by pete -l r -- responder -I eth0")
+        self.assertNotIn("mitm: deny", json.dumps(hook))
 
     def test_pete_rules_deny_inside_shot_for_an_actor(self):
         sb = self.sb
@@ -439,6 +955,154 @@ class TestCommands(unittest.TestCase):
         run("report", "--mask")
         self.assertNotIn("Winter2024!", (figs / "attack-path.svg").read_text())
 
+    def test_shot_draws_the_terminal_and_redraw_marks_it_later(self):
+        sb = self.sb
+        ev = sb.project / "1-enum" / "evidence"
+        p = sb.run("shot", "-q", "--why", "versions", "--mark", "OpenSSH", "-l", "sv", "--", "nmap", "-sV",
+                   "10.10.10.5", env={"PENTRAIL_ACTOR": "pete"}, cwd=sb.project)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        svg, txt = next(ev.glob("*_sv.svg")), next(ev.glob("*_sv.txt"))
+        text = svg.read_text()
+        for part in ("by pete", "why: versions", sb.pt_red_tint):
+            self.assertIn(part, text)
+        c = sb.state()["commands"][-1]
+        self.assertTrue(c["file"].endswith((".png", ".svg")), c["file"])
+        self.assertIn("OpenSSH", sb.run("show", str(c["id"]), check=True, cwd=sb.project).stdout)
+        before = txt.read_bytes()
+        sb.run("shot", "--redraw", str(c["id"]), "--dim", "Nmap", check=True, cwd=sb.project)
+        self.assertNotIn(sb.pt_red_tint, svg.read_text(), "redrawn with the new marks only")
+        self.assertEqual(txt.read_bytes(), before, "the text evidence is never touched")
+        self.assertIn(f"redrew #{c['id']}", (sb.project / "logbook.md").read_text())
+        self.assertNotEqual(sb.run("shot", "--mark", "([", "--", "nmap", "10.10.10.5", cwd=sb.project).returncode, 0)
+
+    def test_browser_keeps_tokens_and_blocks_what_is_out_of_scope(self):
+        import base64 as b64
+        sb = self.sb
+        pt = load_module(sb.home)
+        st = json.loads((sb.project / "state.json").read_text())
+        sent = []
+        tok = make_jwt({"email": "alice@corp.test", "role": "admin", "exp": 9999999999, "iat": 1},
+                       {"alg": "HS256", "kid": "k1"})
+        stored = make_jwt({"sub": "svc", "exp": 9999999999, "iat": 1}, {"alg": "RS256"})
+        png = b"\x89PNG\r\n\x1a\nfake"
+        def call(method, params):
+            if method == "script.evaluate":
+                return {"result": {"type": "string", "value": json.dumps({"localStorage auth": json.dumps({"t": stored})})}}
+            return {"data": b64.b64encode(png).decode()}
+        run = pt.BrowserRun(sb.project, pt.Scope(sb.project, st), allow=["sso.corp.test"], mode="strict",
+                            send=lambda m, p: sent.append((m, p["request"])), call=call, log=lambda line: None)
+        def req(rid, url, headers=(), cookies=()):
+            return {"type": "event", "method": "network.beforeRequestSent", "params": {"isBlocked": True, "request": {
+                "request": rid, "url": url, "method": "GET", "headers": [{"name": k, "value": {"type": "string", "value": v}}
+                                                                         for k, v in headers],
+                "cookies": [{"name": k, "value": {"type": "string", "value": v}} for k, v in cookies]}}}
+        run.on_event(req("r1", "http://10.10.10.5/api/me", [("Authorization", "Bearer " + tok)], [("PHPSESSID", "s3ss10nvalue42")]))
+        run.on_event(req("r2", "https://tracker.example/x.js"))
+        run.on_event(req("r3", "https://sso.corp.test/login"))
+        run.on_event({"type": "event", "method": "network.responseCompleted", "params": {
+            "request": {"request": "r1"}, "response": {"status": 200, "headers": []}}})
+        run.on_event({"type": "event", "method": "browsingContext.load", "params": {"context": "c1", "url": "http://10.10.10.5/"}})
+        run.run_jobs(force=True)
+        self.assertEqual(sent, [("network.continueRequest", "r1"), ("network.failRequest", "r2"),
+                                ("network.continueRequest", "r3")], "in scope and --allow go on, the rest is blocked")
+        self.assertEqual(sorted(t["kind"] for t in run.tokens.values()), ["cookie", "jwt", "jwt"])
+        ev = pt.evidence_dir(sb.project, "enum")
+        args = type("A", (), {"allow": ["sso.corp.test"]})()
+        with contextlib.redirect_stdout(io.StringIO()):
+            pt.browser_save(sb.project, run, "http://10.10.10.5/", ev, "box1_x_browser-10.10.10.5", pt.datetime.now(),
+                            "pete", "log in as alice", args)
+        st = sb.state()
+        c = st["commands"][-1]
+        self.assertEqual((c["cmd"], c["via"], pt.cmd_source(c)), ("browser http://10.10.10.5/", "pete", "browser"))
+        self.assertTrue((sb.project / c["shot"]).is_file())
+        creds = {(x["kind"], x["user"]) for x in st["creds"]}
+        self.assertTrue({("jwt", "alice@corp.test"), ("jwt", "svc"), ("cookie", "")} <= creds, creds)
+        self.assertIn("http://10.10.10.5/api/me", [w["url"] for w in st["web"]])
+        leads = " | ".join(v["desc"] for v in st["vectors"] if v.get("type") == "jwt")
+        self.assertIn("HS256", leads)
+        self.assertNotIn("alg 'none'", leads, "the session cookie is no JWT")
+        env = sb.project / "loot" / "tokens.env"
+        self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+        self.assertIn("export JWT=", env.read_text())
+        log = (sb.project / "logbook.md").read_text()
+        self.assertIn("1 request(s) blocked", log)
+        self.assertNotIn(tok, log + (sb.project / c["file"]).read_text(), "no token in the logbook or the session log")
+        # a shot uses the newest JWT without showing it; the record keeps the placeholder
+        p = sb.run("shot", "-q", "--", "probe", "-H", "Authorization: Bearer {{jwt}}", "http://10.10.10.5/api/me",
+                   cwd=sb.project)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(f"Authorization: Bearer {stored}", (sb.home / "probe.txt").read_text())
+        last = sb.state()["commands"][-1]["cmd"]
+        self.assertIn("{{jwt}}", last)
+        self.assertNotIn(stored, last + (sb.project / "logbook.md").read_text())
+        sb.run("shot", "-q", "--", "probe", "-H", "X: {{bearer}}", "http://10.10.10.5/", check=True, cwd=sb.project)
+        self.assertIn(stored, (sb.home / "probe.txt").read_text(), "a JWT is a bearer token too")
+        p = sb.run("shot", "-q", "--", "probe", "-H", "X: {{bearer:10.10.10.99}}", "http://10.10.10.5/", cwd=sb.project)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("No bearer for 10.10.10.99", p.stderr + p.stdout)
+        # the guardrail: a window is the tester's yes, a headless look is allowed, a token is credential use
+        sb.run("pete", "install", check=True, cwd=sb.project)
+        self.assertEqual(sb.hook("pentrail browser http://10.10.10.5/")["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertEqual(sb.hook("pentrail browser --headless --for 10 http://10.10.10.5/"), {})
+        decision = sb.hook("pentrail shot -q --by pete -- curl -H 'Authorization: Bearer {{jwt}}' http://10.10.10.5/")
+        self.assertEqual(decision["hookSpecificOutput"]["permissionDecision"], "ask")
+        p = sb.run("browser", "http://8.8.8.8/", "--headless", env={"PENTRAIL_ACTOR": "pete"}, cwd=sb.project)
+        self.assertEqual(p.returncode, 3, "the start page must be in scope")
+
+    def test_review_fixes_for_pete_and_the_record(self):
+        sb = self.sb
+        pete = {"PENTRAIL_ACTOR": "pete"}
+        (sb.project / "loot").mkdir(exist_ok=True)
+        (sb.project / "loot" / "tokens.env").write_text("export JWT=eyJsecret\n")
+        # an actor never widens the browser's reach, and never reads the credential store, not even in a shot
+        for args in (["browser", "--headless", "--allow", "evil.example", "http://10.10.10.5/"],
+                     ["browser", "--headless", "--proxy", "1.2.3.4:8080", "http://10.10.10.5/"],
+                     ["shot", "-q", "--", "cat", "loot/tokens.env"],
+                     ["shot", "-q", "--", "cat", "lo?t/tok*"],
+                     ["shot", "-q", "--", "cat", "../box1/state.json"]):
+            self.assertEqual(sb.run(*args, env=pete, cwd=sb.project).returncode, 3, args)
+        sb.run("pete", "install", check=True, cwd=sb.project)
+        for cmd in ("pentrail browser --headless --allow evil.example http://10.10.10.5/",
+                    "pentrail shot -q --by pete --why x -- cat loot/tokens.env", "cat lo?t/*", "cat sta*.json"):
+            self.assertEqual(sb.hook(cmd)["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
+        why = sb.hook("curl -s http://10.10.10.5/loot/index.html")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertNotIn("credential", why, "a URL's path is no file of yours (it is denied for going around shot)")
+        # a token the tool prints back gets its placeholder again
+        sb.run("cred", "add", "svc:Winter2024!", check=True, cwd=sb.project)
+        st = json.loads((sb.project / "state.json").read_text())
+        pt = load_module(sb.home)
+        with pt.locked(sb.project):
+            st = pt.load_state(sb.project)
+            pt.add_cred(st, pt.cred_entry("alice", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.c2ln", "10.10.10.5", kind="jwt"))
+            pt.save_state(sb.project, st)
+        p = sb.run("shot", "-l", "echo", "--", "say", "-H", "Authorization: Bearer {{jwt}}", "http://10.10.10.5/",
+                   check=True, cwd=sb.project)
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", p.stdout, "nor on the screen")
+        self.assertIn("> -H Authorization: Bearer {{jwt}}", p.stdout)
+        ev = next((sb.project / "1-enum" / "evidence").glob("*_echo.txt")).read_text()
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", ev)
+        self.assertIn("{{jwt}}", ev)
+        # --redraw draws evidence only, and a picture in scans/ is never read as a scan
+        (sb.project / "1-enum" / "scans" / "initial.txt").write_text(
+            "# Nmap 7.94 scan initiated x as: nmap -oN initial.txt 10.10.10.5\nNmap scan report for 10.10.10.5\n22/tcp open ssh\n")
+        sb.run("next", check=True, cwd=sb.project)
+        cid = next(c["id"] for c in sb.state()["commands"] if "initial.txt" in c.get("file", ""))
+        self.assertNotEqual(sb.run("shot", "--redraw", str(cid), "--mark", "ssh", cwd=sb.project).returncode, 0)
+        self.assertFalse((sb.project / "1-enum" / "scans" / "initial.svg").exists())
+        # a masked HTML report carries no credential in a screenshot
+        sb.run("shot", "-q", "-l", "pw", "--", "probe", "Winter2024!", "http://10.10.10.5/", check=True, cwd=sb.project)
+        vid = None
+        with pt.locked(sb.project):
+            st = pt.load_state(sb.project)
+            c = st["commands"][-1]
+            vid = pt.add_vector(sb.project, st, "password in output", "10.10.10.5", by=c["id"])
+            pt.save_state(sb.project, st)
+        sb.run("finding", str(vid), check=True, cwd=sb.project)
+        sb.run("report", "--mask", "--html", check=True, cwd=sb.project)
+        html = (sb.project / "5-report" / "report.html").read_text()
+        self.assertNotIn("Winter2024!", html)
+        self.assertIn("[hidden]", html)
+
     def test_a_scan_file_cannot_name_its_own_command(self):
         sb = self.sb
         scans = sb.project / "1-enum" / "scans"
@@ -499,6 +1163,12 @@ class TestCommands(unittest.TestCase):
         self.assertEqual(sb.hook("pentrail shot -q --by pete --why 'x' -l h -- hydra -P x ssh://10.10.10.5")
                          ["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertEqual(sb.hook("pentrail trace --by pete"), {})
+        for read in ("cat state.json", "cat loot/tokens.env", "grep -r eyJ loot", "ls .browser/profile-1/",
+                     "python3 -c 'print(open(\"state.json\").read())'"):
+            d = sb.hook(read)["hookSpecificOutput"]
+            self.assertEqual(d["permissionDecision"], "deny", read)
+            self.assertIn("{{jwt}}", d["permissionDecisionReason"])
+        self.assertEqual(sb.hook("cat 1-enum/enum.md"), {}, "the docs stay readable")
 
 
 class TestCapture(unittest.TestCase):

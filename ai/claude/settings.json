@@ -16,11 +16,19 @@
       "Bash(pentrail vector working *)",
       "Bash(pentrail vector dead *)",
       "Bash(pentrail vector done *)",
+      "Bash(pentrail objectives)",
+      "Bash(pentrail objective add *)",
+      "Bash(pentrail objective open *)",
+      "Bash(pentrail objective active *)",
+      "Bash(pentrail objective blocked *)",
+      "Bash(pentrail objective met *)",
       "Bash(pentrail next *)",
       "Bash(pentrail suggest *)",
       "Bash(pentrail seen *)",
       "Bash(pentrail trace *)",
       "Bash(pentrail show *)",
+      "Bash(pentrail graph *)",
+      "Bash(pentrail techniques *)",
       "Bash(pentrail runbook *)",
       "Bash(pentrail note *)",
       "Bash(pentrail notes *)",
@@ -38,12 +46,14 @@
       "Bash(pentrail ai brief)",
       "Bash(pentrail ai status *)",
       "Bash(pentrail pete brief)",
-      "Bash(pentrail pete status *)"
+      "Bash(pentrail pete status *)",
+      "Bash(pentrail browser *)"
     ],
     "ask": [
       "Bash(pentrail finding *)",
       "Bash(pentrail findings *)",
       "Bash(pentrail report *)",
+      "Bash(pentrail repo *)",
       "Bash(pentrail phase *)",
       "Bash(pentrail target *)",
       "Bash(pentrail use *)",
@@ -88,6 +98,8 @@
       "Bash(pentrail update *)",
       "Bash(pentrail upgrade *)",
       "Bash(pentrail uninstall *)",
+      "Bash(pentrail panic *)",
+      "Bash(pentrail gate *)",
       "Bash(scope-ok *)",
       "Bash(PENTRAIL_SCOPE_OK=*)",
       "Edit(/0-scope/**)",
@@ -96,7 +108,8 @@
       "Edit(/CLAUDE.md)",
       "Edit(/.claude/**)",
       "Read(/state.json)",
-      "Read(/loot/**)"
+      "Read(/loot/**)",
+      "Read(/.browser/**)"
     ]
   },
   "hooks": {

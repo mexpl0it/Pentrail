@@ -45,6 +45,26 @@ pentrail shot -q --by pete --why "other sites behind the same IP" -l vhosts-80 -
 - Look at the page source for comments, JS files with API routes, version strings, and
   forms (login, upload, search).
 
+## Behind a login
+
+PeTe never types passwords. When the interesting part is behind a login, ask the tester to
+log in through pentrail (`browser_login: ask`, a window opens for them):
+
+```bash
+pentrail browser https://app.box.htb/login --why "log in as the test user to reach the API"
+```
+
+pentrail keeps the tokens, the API paths the pages call and screenshots. Use a token
+without ever seeing it (each use is `credentialed_enum: ask`):
+
+```bash
+pentrail shot -q --by pete --why "what the API gives a normal user" -l api-users -- curl -s -H 'Authorization: Bearer {{jwt}}' https://app.box.htb/api/users
+```
+
+The JWT leads pentrail adds (alg, `kid`, expiry) are for the tester to weigh. Cracking a
+signing secret is brute force (`deny`). For a look without logging in, a headless session
+is `web_content_discovery`: `pentrail browser --headless --for 20 <url>`.
+
 ## What to look for
 
 Admin and login panels, `.git/`, backups (`.bak`, `.old`, `~`), upload forms, API docs

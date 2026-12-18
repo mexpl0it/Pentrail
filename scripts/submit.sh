@@ -22,7 +22,7 @@ ask() {
   case $a in y|Y|yes|j|J|ja) return 0;; *) return 1;; esac
 }
 checks() {
-  say "checks"
+  say "checks: compile, then the test suite (about a minute, quiet until it is done)"
   python3 -m py_compile pentrail.py
   python3 -m unittest discover -s tests -q </dev/null      # tests never read your keyboard
 }
@@ -71,6 +71,22 @@ if [ "$release" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------------------- submit
+# A branch whose pull request was merged is used up: with squash merges its next PR (or a
+# branch cut from it) would carry the old commits again. GitHub deletes it after the merge,
+# so its upstream is gone; gh, when there, also knows the merged PR.
+if [ "$cur" != main ]; then
+  git fetch -q --prune origin 2>/dev/null || say "origin not reachable: cannot check whether $cur was merged"
+  track=$(git for-each-ref --format='%(upstream:track)' "refs/heads/$cur")
+  merged=""
+  if command -v gh >/dev/null; then
+    merged=$(gh pr list --head "$cur" --state merged --json number -q '.[0].number' 2>/dev/null || true)
+  fi
+  if [ "$track" = "[gone]" ] || [ -n "$merged" ]; then
+    die "$cur was merged already${merged:+ (PR #$merged)}; start a fresh branch from main for these changes:
+    git stash && git switch main && git pull --ff-only && git switch -c <prefix>/<topic> && git stash pop
+  then run scripts/submit.sh again"
+  fi
+fi
 if [ -n "$branch" ] && [ "$branch" != "$cur" ]; then
   case $branch in
     feat/*|fix/*|pete/*|docs/*|test/*|chore/*) ;;

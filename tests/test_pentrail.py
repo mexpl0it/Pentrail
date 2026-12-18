@@ -119,6 +119,63 @@ class TestRepository(unittest.TestCase):
     """The shape of the repository: one file that compiles, versions that agree, an AI
     layer whose skills only name pentrail commands that exist."""
 
+    def test_development_notes_stay_out_of_git(self):
+        p = subprocess.run(["git", "ls-files", "CLAUDE.md", ".claude", ".worktrees", ".superpowers", "docs"],
+                           cwd=REPO, capture_output=True, text=True)
+        if p.returncode != 0:
+            self.skipTest("not a git checkout")
+        self.assertEqual(p.stdout.split(), [], "Claude Code notes, skills and workspaces for working on "
+                                               "pentrail are local (.gitignore, .git/info/exclude)")
+
+    def test_submit_refuses_a_branch_that_was_merged_already(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            (tmp / "bin").mkdir()
+            (tmp / "bin" / "gh").write_text("#!/bin/sh\nexit 1\n")      # no GitHub: no network
+            (tmp / "bin" / "gh").chmod(0o755)
+            env = dict(os.environ, HOME=str(tmp), GIT_CONFIG_NOSYSTEM="1", PATH=f"{tmp / 'bin'}:{os.environ['PATH']}",
+                       GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                       GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+            work = tmp / "work"
+            git = lambda *a, cwd=work: subprocess.run(["git", "-c", "commit.gpgsign=false", *a], cwd=cwd, env=env,
+                                                      check=True, capture_output=True, text=True)
+            git("init", "-q", "--bare", "origin.git", cwd=tmp)
+            git("symbolic-ref", "HEAD", "refs/heads/main", cwd=tmp / "origin.git")
+            git("init", "-q", "work", cwd=tmp)
+            git("symbolic-ref", "HEAD", "refs/heads/main")
+            (work / "scripts").mkdir()
+            shutil.copy(REPO / "scripts" / "submit.sh", work / "scripts" / "submit.sh")
+            (work / "pentrail.py").write_text('VERSION = "1.0.0"\n')
+            (work / "tests").mkdir()
+            (work / "tests" / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n"
+                                                       "    def test_ok(self):\n        pass\n")
+            git("add", "-A"); git("commit", "-qm", "start")
+            git("remote", "add", "origin", str(tmp / "origin.git")); git("push", "-q", "origin", "main")
+            submit = lambda: subprocess.run(["bash", "scripts/submit.sh", "--dry-run", "-y", "-m", "Add a thing"], cwd=work,
+                                            env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            git("switch", "-q", "-c", "feat/new")                    # a fresh branch goes through
+            (work / "new.txt").write_text("new\n")
+            p = submit()
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("(dry run) git commit", p.stdout)
+            self.assertIn("about a minute", p.stdout)
+            (work / "new.txt").unlink()
+            git("switch", "-q", "main")
+            git("switch", "-q", "-c", "feat/old")                    # merged on GitHub, branch deleted there
+            (work / "a.txt").write_text("a\n"); git("add", "-A"); git("commit", "-qm", "a")
+            git("push", "-q", "-u", "origin", "feat/old")
+            git("branch", "-q", "-D", "feat/old", cwd=tmp / "origin.git")
+            (work / "b.txt").write_text("b\n")                      # more work on the used-up branch
+            for args in ([], ["-b", "feat/newer"]):                   # and a new branch cut from it
+                p = subprocess.run(["bash", "scripts/submit.sh", "--dry-run", "-y", "-m", "Add more", *args], cwd=work, env=env,
+                                   capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("feat/old was merged already", p.stderr)
+                self.assertIn("git switch main", p.stderr)
+                self.assertNotIn("(dry run) git commit", p.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp(prefix="pentrail-mod-"))

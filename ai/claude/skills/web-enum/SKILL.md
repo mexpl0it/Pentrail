@@ -58,7 +58,7 @@ pentrail keeps the tokens, the API paths the pages call and screenshots. Use a t
 without ever seeing it (each use is `credentialed_enum: ask`):
 
 ```bash
-pentrail shot -q --by pete --why "what the API gives a normal user" -l api-users -- curl -s -H 'Authorization: Bearer {{jwt}}' https://app.box.htb/api/users
+pentrail http -q --why "what the API gives a normal user" -l api-users -H 'Authorization: Bearer {{jwt}}' https://app.box.htb/api/users
 ```
 
 The JWT leads pentrail adds (alg, `kid`, expiry) are for the tester to weigh. Cracking a

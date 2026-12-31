@@ -57,9 +57,27 @@ python3 -m py_compile pentrail.py
 python3 -m unittest discover -s tests -v      # throwaway $HOME, stand-in tools, no network, no sudo
 ```
 
+The tests start pentrail the way its launcher does, through the loader at the top of
+`pentrail.py`, and share one compiled copy for the whole run: compiling the file is most of
+what a call costs. Without that the suite takes about twice as long.
+
 A new command needs its `cmd_*` function, a subparser in `build_parser()`, a
 `HELP_SECTIONS` row, a `DETAILS` entry, the README, the CHANGELOG and a test. Never test
 against hosts you may not touch.
+
+## The studio
+
+The window `pentrail studio` serves is a Next.js site in `studio/` (React, TypeScript, no UI
+kit), exported to static files in `studio/dist/`. Git keeps `studio/dist/`, so users need no
+Node. After changing anything in `studio/`, rebuild and commit the result with it:
+
+```bash
+scripts/build-studio.sh        # Node 20.9+; corepack fetches the pinned pnpm, no sudo
+```
+
+A screen reads only `/api/...`, which runs a pentrail command with `--json`: when a screen
+needs a fact no command prints, add it to that command's `--json` first. The tests check
+that the build names no host on the internet and that the versions are pinned.
 
 ## Pushing and releasing
 

@@ -24,7 +24,7 @@ the finding file with your file tools.
 | Summary | two sentences: what is wrong, where |
 | Impact | what an attacker gains, in the client's terms; no exaggeration |
 | Steps to reproduce | numbered steps, each with the command and its id (`#16`); the tester must be able to repeat them with `pentrail runbook --ids ...` |
-| Evidence | the evidence files pentrail linked, with the screenshot of the command that found it; quote the lines that matter and mark them in the screenshot first (`pentrail shot --redraw <id> --mark '<regex>'`) |
+| Evidence | the evidence files pentrail linked, with the screenshot of the command that found it; quote the lines that matter in a code block, exactly as the tool printed them (find them with `pentrail trace --grep`), and mark them in the screenshot first (`pentrail shot --redraw <id> --mark '<regex>'`) |
 | Remediation | the concrete fix (version, setting, config line), and a reference |
 | References | CVE, CWE, vendor advisory, OWASP |
 
@@ -34,13 +34,30 @@ say which vector string you used. When unsure, propose a rating and let the test
 Only what the record shows goes in. Steps you did not run (exploitation) are written as
 "the tester confirmed ..." only after the tester did and recorded it.
 
+Proof (`pentrail finding` shows P0-P4, `--json` says why) comes from the record: name the
+commands in the `Commands` row (P1), quote their output word for word in a code block (P2:
+`report --check` warns about a quoted line that is not in the output; write `...` for lines
+you leave out and keep `[secret]` where a value is masked), then `pentrail retest F01`
+(P3). P4 is the tester's `finding F01 --confirm`; you cannot run it, and a Status you type
+does not count.
+
+The tester can send one finding to a developer (`pentrail poc F01`, theirs to run). It holds the
+text you wrote, so write Summary, Impact, Steps and Remediation for someone who does not know the
+project: no internal notes, no other host or finding, and no credential, also not in a sentence.
+
 ## The report
 
 ```bash
 pentrail report            # fills 5-report/report.md (an ask step)
-pentrail report --html     # also a styled report.html
+pentrail report --check    # what is not ready for a final version
+pentrail report --pdf      # a PDF draft (0.1, 0.2 ...)
 pentrail report --mask     # hides credentials, for sharing
 ```
+
+A final version (`report --final`) is the tester's: you cannot run it. Run `report --check`
+and help the tester close what it lists. Name the commands that show a finding in its
+`Commands` row (`#12, #14`); the report draws its trace from them. Write plainly: no filler
+("it is important to note", "robust", "leverage"), no emoji; the check flags them.
 
 The tester writes the executive summary and conclusion; you can draft them from the
 findings for them to edit. The appendix (hosts, commands with who ran them, evidence,

@@ -7,7 +7,8 @@ description: The pentest phases pentrail is organised by (scope, enum, foothold,
 
 pentrail lays a project out by phase. Each phase has a folder, a Markdown doc the tester
 writes in (pentrail fills the blocks between `<!-- pentrail:auto ... -->` markers), and an
-`evidence/` folder.
+`evidence/` folder (yours to read through `pentrail show` and `pentrail trace --grep`, not
+directly).
 
 | Phase | Folder | What happens | PeTe |
 |---|---|---|---|

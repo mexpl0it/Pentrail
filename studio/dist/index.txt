@@ -1,0 +1,29 @@
+1:"$Sreact.fragment"
+2:"/_next/static/chunks/2bta4sv5qv6rj.js"
+3:I[43896,["$2"],"default"]
+4:I[20132,["$2"],"default"]
+5:"/_next/static/chunks/2_iwgv_d1a5jd.js"
+6:I[85454,["$2","$5"],"Frame"]
+7:I[58774,["$2","$5"],""]
+9:I[87894,["$2"],"ClientPageRoot"]
+a:"/_next/static/chunks/39tgqr-1dtqrr.js"
+b:"/_next/static/chunks/0jmlzfndpcyah.js"
+c:I[31713,["$2","$a","$b"],"default"]
+f:I[45211,["$2"],"OutletBoundary"]
+10:"$Sreact.suspense"
+12:"ViewportBoundary"
+13:I[45211,["$2"],"$12"]
+15:"MetadataBoundary"
+16:I[45211,["$2"],"$15"]
+18:I[61847,["$2"],"default",1]
+:HL["/_next/static/chunks/3a0mq32td677l.css","style"]
+:HL["/_next/static/media/GeistMono_Variable.p.23cu1et_81sfl.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
+:HL["/_next/static/media/Geist_Variable-s.p.268jyhz2b6sa1.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
+8:[["children",{"s":"__PAGE__","h":512,"d":{"r":["$","$1","c",{"children":[["$","$L9",null,{"Component":"$c","serverProvidedParams":{"searchParams":{},"params":{},"promises":["$@d","$@e"]}}],[["$","script","script-0",{"src":"/_next/static/chunks/39tgqr-1dtqrr.js","async":true,"nonce":"$undefined"}],["$","script","script-1",{"src":"/_next/static/chunks/0jmlzfndpcyah.js","async":true,"nonce":"$undefined"}]],["$","$Lf",null,{"children":["$","$10",null,{"name":"Next.MetadataOutlet","children":"$@11"}]}]]}],"p":false,"v":null}}]]
+0:{"P":null,"c":["",""],"q":"","i":false,"t":{"t":{"s":"","h":528,"d":{"r":["$","$1","c",{"children":[[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/3a0mq32td677l.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}],["$","script","script-0",{"src":"/_next/static/chunks/2bta4sv5qv6rj.js","async":true,"nonce":"$undefined"}]],["$","html",null,{"lang":"en","className":"B8idAa_variable _3VWP-W_variable","suppressHydrationWarning":true,"children":[["$","head",null,{"children":["$","script",null,{"dangerouslySetInnerHTML":{"__html":"try{var t=localStorage.getItem(\"pentrail.theme\");if(t!==\"light\"&&t!==\"dark\")t=matchMedia(\"(prefers-color-scheme: dark)\").matches?\"dark\":\"light\";document.documentElement.dataset.theme=t}catch(e){}"}}]}],["$","body",null,{"children":["$","$L3",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$L4",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":[["$","$L6",null,{"children":["$","div",null,{"className":"stack","children":[["$","h1",null,{"className":"title","children":"Nothing here"}],["$","p",null,{"className":"lede","children":["This address is not part of the studio. ",["$","$L7",null,{"href":"/","children":"See all projects"}],"."]}]]}]}],[]],"forbidden":"$undefined","unauthorized":"$undefined"}]}]]}]]}],"p":false,"v":null},"c":"$Q8"},"h":{"r":["$","$1","h",{"children":[null,["$","$L13",null,{"children":"$L14"}],["$","$L16",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$10",null,{"name":"Next.Metadata","children":"$L17"}]}],null]}],["$","meta",null,{"name":"next-size-adjust","content":""}]]}],"p":false,"v":null}},"m":"$undefined","G":["$18",[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/3a0mq32td677l.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}]]],"S":true,"r":"$undefined","s":"$undefined","a":"$undefined","p":"$undefined","d":"$undefined","b":"aae206ba83513fa02f12"}
+d:{}
+e:"$8:0:1:d:r:props:children:0:props:serverProvidedParams:params"
+14:[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]
+19:I[52779,["$2"],"IconMark"]
+11:null
+17:[["$","title","0",{"children":"Pentrail studio"}],["$","meta","1",{"name":"description","content":"Your pentest record in a window: projects, scope, hosts, leads, runs, findings and the audit trail."}],["$","meta","2",{"name":"robots","content":"noindex, nofollow"}],["$","link","3",{"rel":"icon","href":"/icon.svg?icon.3pmdi291zk3f8.svg","sizes":"any","type":"image/svg+xml"}],["$","$L19","4",{}]]

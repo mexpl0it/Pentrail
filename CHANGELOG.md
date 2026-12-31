@@ -8,6 +8,29 @@ in `CONTRIBUTING.md`.
 ## Unreleased
 
 Changed
+- **A retest says what it found in words**: still there, no longer seen (2 of 2 lines gone), changed
+  (some are gone, or not checked), or could not tell. The list of findings, the trail and the studio say
+  the same. A target that does not answer is now "could not tell"; it used to read as fixed.
+- **A quote is matched with what a command printed, not with its command line** or the request it sent:
+  a payload stands there whatever the target answers. A finding that quoted only that drops to P1.
+- **`pentrail status` is one calm page**: the project in a line, only what is not as usual, what
+  waits for you and the trail of your findings and the leads you work on. The whole card (VPN,
+  scope, gates, counts, the last logbook lines) is `pentrail status -v`. `vectors`,
+  `approvals --all` and `show` name the command, lead or finding each belongs to; `pentrail graph`
+  ties a finding to its commands (`PROVEN_BY`).
+- **A fleet round is a run.** `pentrail runs` and the studio's Runs said nothing ran together after
+  a round of workers; now each round is there with its commands.
+- **What builds and tests pentrail is pinned.** The studio is built with pnpm 10.34.10 instead of
+  9.15.9 (25 known holes, none in what you run), fixed by checksum; the GitHub Actions run at an
+  exact commit instead of a tag that can move.
+- **`pentrail shot` shows a tool's output as it comes**, instead of all at once at the end,
+  and keeps stdout and stderr in the order the tool wrote them (they used to be stdout first,
+  then stderr). Each command now records its exit code and how long it ran: `trace` shows
+  the exit code, `runs` counts the failures.
+- **A calmer terminal.** `status` folds repeated logbook lines into one (`×3`) and only
+  warns "No VPN active" for a project that uses one (an IP target, a VPN configured, not
+  made with `--no-vpn`); otherwise its card shows `VPN -`. `trace` has a header row over each
+  table, its exit column filled, and a footer like the one under `runs` and `fleet`.
 - **`pentrail status` says when pentrail is halted**, first thing on its card: since when, by
   whom, the reason and how to resume. Two new rows: `gates` (the exploitation gate, how many
   other rules are on ask, and which are allow) and `now` (what runs right now, who runs it and
@@ -31,8 +54,298 @@ Changed
   red links. Severity labels and the severity chart use one scale: Critical filled red, High
   orange, Medium amber, Low and Info grey. The web figure draws redirects blue, so red stays
   for errors and findings. Terminal screenshots keep their own colours.
+- **PeTe no longer opens evidence files.** A tool can print a password into a recording or a
+  shot, and `show` masks it but `cat` did not. The guardrail, `shot` and PeTe's settings now
+  refuse an actor's command that reads, lists, searches or writes the `evidence/` folders, also
+  through a glob, `../` or a walk of `1-enum/` or the project; PeTe reads output with `show`
+  and searches it with `trace --grep`. `1-enum/enum.md` and `1-enum/scans/` stay readable.
 
 Added
+- **The Observer: a draft when a worker stalls.** `pentrail config fleet_observer on` (off unless you
+  say so) adds one more worker to each round you propose, on call, and your approval covers it like
+  the others. pentrail already saw when a worker stalled; now it wakes the Observer for that worker,
+  which reads its steps and hands back one message for it. That message is a draft: it waits under
+  "Waiting for you", in `pentrail fleet draft` and on the worker's row in the studio, until you send
+  it (`fleet draft 1 send`), send your own words (`fleet draft 1 send "..."`) or drop it
+  (`fleet draft 1 drop`). The Observer sends nothing itself, to a target or to a worker; it looks at
+  one worker at a time within its own budget, and a round where nobody stalls never starts it.
+- **`pentrail fleet log <id> --full --last 20`**: only a worker's last steps, each output cut to four
+  lines, for where a long session stands now. It is what the Observer reads.
+- **A lead keeps why it ended.** What follows the id is the reason: `pentrail vector dead 3 login
+  refused (#14)`; `(#14)` names the recorded command that shows it, and one that is not in the record
+  is refused. The reason stands under the lead in `vectors`, `hosts`, the trail, `1-enum/enum.md` and
+  the studio, where you can give or change it. It used to be dropped without a word. An agent has to
+  give one to close a lead, and the list says the words are its own (`by pete`); you need none.
+- **The report says what was tested without a result**: the leads that came to no finding with how
+  they ended and why, and the ones still open as not followed up (`report_leave_out leads` switches it
+  off). `report --check` warns for leads closed without a reason and for leads still open.
+- **`pentrail left`: what the test left on the target.** An account, a file, a record: on a list
+  with the command that made it (`left add "account svc_test on DC01 (#12)"`), until it is gone
+  (`left gone 1 "... (#31)"`) or you say why it stays (`left stays 1 <why>`). `status` says so in one
+  line while something is still there, the report states the list, and a final version waits until
+  each entry is gone or stays. In the studio the list is on the Report tab, and PeTe's session brief
+  names what is still there. An agent names the command for what it made and for what it removed; what
+  stays, changing that, and taking an entry off the list are yours.
+- **`pentrail poc F01`, and Make PoC in the studio: one finding for a developer.** A page that opens
+  anywhere (no script, nothing loaded) and the same as Markdown for a ticket: what is wrong, why it
+  matters, the steps as lines to copy, what you should see, the proof with its time and SHA-256, how
+  to fix it and how to check the fix. Only what the finding says and quotes; secrets by name or
+  hidden, your files and project not named. Yours only, and pentrail sends nothing: read it first, a
+  password it does not recognise stays readable.
+- **An agent's commands run in a closed cell.** What PeTe or a worker runs through `shot` sees this
+  project and your tools, not your home, your keys or another client's project, and reaches only
+  the scope, whatever a script in it does. An address or name out of scope is refused at once and
+  stands with the command in `trace`, `show` and the studio; a worker that tries it raises an alert
+  (`escape`). It writes in `1-enum/scans/` only, and pentrail takes over plain files: no links, no
+  hidden files, no `CLAUDE.md`. `retest` and `runbook` rerun an agent's command in the cell too. It needs `bubblewrap`, `passt` and `nftables` (`pentrail setup` installs them, `doctor`
+  checks); without them an agent's command does not run. Your own commands run as before. `config
+  cell_paths <folder>` shows a tool that lives in your home; `config agent_cell off` is yours only.
+  A `sudo` line runs outside it, so it always asks you first.
+- **An agent stays in its project**: `use`, `resume` and `PENTRAIL_PROJECT` for another one are
+  refused, and `ingest` and `http --data-file` take only this project's files. A fleet worker
+  cannot start agents of its own, an agent's shot does not run pentrail itself, and your yes to a
+  command holds for the files it names as they were then.
+- **`pentrail trail`: what led to what.** One line for each finding and lead, per host and service:
+  the command it came from, the lead, the finding, and what is next before it can go in the report.
+  Above it what waits for you, each with the command that moves it on. `pentrail trail F01`,
+  `'lead 3'`, `12` (a command), `a1` or a host shows one thing. The links come from the record; a lead that
+  only looks like a finding says so (`lead #4?`), and `pentrail vector link 4 F01` ties them
+  together; `vector unlink 4 F01` says it is not part of it. Both are yours, not an agent's.
+- **The studio follows the same trail on every screen.** A project's Overview is now its central
+  page: where it stands in a sentence, what waits for you (fleet rounds too, which it left out) and
+  the trail, a red line from the command to the finding and what is next. The other screens say
+  what each thing led to, and every command, lead, finding, agent, round and host is a link.
+- **Fewer tabs, less on a screen.** Runs and Decisions are under Audit; Leads are lines instead of
+  cards, web paths fold, and the header names only what is not as usual.
+- **`pentrail studio`: your projects in a browser window.** It serves the studio on
+  127.0.0.1 and shows what the commands print with `--json`: the projects, a project's
+  overview, scope, hosts, leads, runs, findings, decisions and audit trail, and the report.
+  The link it prints opens it once, in one browser; it answers only 127.0.0.1 and localhost,
+  and only reads. An agent cannot start it (exit 3). Without it, everything works in the
+  terminal as before.
+- **The studio acts.** From the window you answer decisions, hit or lift the kill switch, set
+  the PeTe gates, add and remove your own rules, change the scope, move leads, add and advance
+  objectives, confirm and retest findings, make the report and replay a recorded request. Each
+  is the command you would type, run as you and recorded as "you (studio)"; only the studio's
+  own page can send one. Agents are fenced off: the guardrail refuses their commands and
+  fetches that reach a running studio, and their reads of a browser profile.
+- **The studio is live.** A window follows its project as the record changes (a command
+  finishes, a decision waits, PeTe runs a round) and reads again by itself; the header says
+  Live, or Reconnecting while the studio is away.
+- **New marks.** Pentrail's is a P whose bowl is a target, on a trail of two steps, with one
+  red point; PeTe's is the same target as a reticle. The studio shows them in the header and
+  on PeTe's settings, and has a favicon; the terminal banner is quieter, and PeTe's face in the
+  `pentrail ai` commands is now its reticle.
+- **The studio's tabs follow the work**: Overview, Scope, Runs, Hosts, Leads, Findings, Report,
+  then apart Decisions, Audit and Settings.
+- **`pentrail trace` shows what the guards stopped.** A Blocked part lists every attempt a
+  guard refused, oldest first: who tried, which guard (the scope guard, a PeTe rule, your rule,
+  the halt, the tester only, the guardrail) and why, masked. `trace --json` has them as
+  `blocked`; the studio's audit trail draws them as crossed red points.
+- **`pentrail objectives` says how many are met** ("1 of 3 met"), and under a met objective
+  the findings its evidence names, with their severity. `objectives --json` has them as
+  `findings`; `coverage --json` says who did each check.
+- **Search the record from the studio**: Ctrl+K (Cmd+K on a Mac), or the button in the
+  header. Type a host, a port, a finding, a lead, a decision or a command (`#12` or part of
+  its line); Enter goes there. With nothing to go to it searches the recorded output.
+- **Smaller things in the studio**: objectives with a bar and the findings that met them; a
+  coverage matrix on Hosts (a row per host, a column per check, who did it); a copy button
+  on every command line; a command opens from a link (`&cmd=12`) and Back closes it; the
+  header says "VPN down" or "VPN up" with the tunnel's address.
+- **`pentrail gate` alone lists the gates**: the five, their values and what each opens, as
+  the studio's Settings tab shows them (`status --json` carries the same words as `gate_text`).
+- `show --json` says whether a command is a `pentrail http` request that `http --replay` can
+  send again (`replay`), for the studio's Replay button.
+- **Setup brings the studio too.** `pentrail setup` copies the built window to
+  `~/.local/share/pentrail/studio` (step 6, after asking), `update` refreshes it, `uninstall`
+  removes it and `doctor` says where it is. Without it, everything works in the terminal.
+- **`pentrail scope --json`**: the scope (in, out, what resolved into it, conflicts) and the
+  guard as JSON.
+- **`pentrail report --json` prints the attack path too**: a row per host, a cell per stage,
+  as the PDF draws it.
+- **`--json` for `list`, `status`, `vectors`, `objectives`, `runs` and `show <id>`**: the
+  projects with their findings per severity and the decisions waiting; the VPN, guard, gates,
+  halt, what runs now and the counts; each lead with the command that found it; each run with
+  its steps and outcome; one command with its whole output. Credentials are masked, and for an
+  agent the output of `show` is marked as the target's.
+- **The fleet's profiles.** `pentrail fleet profiles` lists the workers a round can have,
+  in the order of the work: Lead (PeTe itself), OSINT, Recon, Web, SMB & AD, Verifier,
+  Retester, Illustrator, Reporter and Reviewer, each with a budget and whether it only reads
+  the record. `pentrail pete install` puts them in the project as Claude Code agents
+  (`.claude/agents/`); `pete remove` takes them out again.
+- **Rounds of workers.** `pentrail fleet propose` proposes a round from what is left in
+  scope: one worker per host and area (Recon when no full TCP scan ran, Web for an untested
+  web port or its virtual hosts, SMB & AD for SMB, LDAP, Kerberos or WinRM), each with an id
+  (`a1`, `a2`, ... never reused), a task, a budget and why. PeTe may propose; only you
+  approve (`pentrail fleet approve <n>`). `pentrail fleet` shows a worker as its profile with
+  its id beneath it; `pentrail fleet rounds` lists the rounds.
+- **Running a round.** `pentrail fleet run <n>` starts the approved workers as headless Claude
+  Code sessions with PeTe's hooks, each under its own id, two at a time
+  (`pentrail config fleet_workers`), and shows each worker's log as it works, the way a
+  Claude Code session reads: what it says, each command with the first lines of its output
+  (a shot as the command it runs, with its why), what you told it, and what was held,
+  refused or blocked; then its hand-back, how it ended and what it spent (turns, tokens,
+  cost). `-q` shows only the end. `pentrail fleet log <id> --full` gives the same log with
+  all of each output, masked. Nothing a worker or a target wrote reaches your terminal with
+  its escape sequences. A round starts only in a project Claude Code
+  trusts (it ignores PeTe's allow rules elsewhere), and a worker's budget is 100k tokens and
+  10 turns. Ctrl+C stops the round, and so does `pentrail panic`: every worker is stopped and
+  the round reads "stopped by panic".
+- **A worker's question waits, your answer resumes it.** A worker that needs your yes is
+  parked, its question in `pentrail approvals`. Your answer resumes it in its own session,
+  told what you said; no answer in 30 minutes ends it. `pentrail approve --round <n>`
+  answers every question of a round with one yes (each still covers one command, once), and
+  `pentrail fleet resume <n>` watches a round's questions again.
+- **Budgets, steering and stopping.** A worker near its budget is told to write up and end,
+  and is stopped at it. `pentrail fleet steer <agent> "<text>"` sends a worker a message it
+  reads at its next step; `pentrail fleet stop <agent> --why "..."` (or `--round <n>`) ends
+  it now. Both are yours, and both are in the logbook.
+- **Your own model addresses: a gateway, OpenRouter, a local model.** `pentrail model add
+  <name> --url <address> --model <model>` takes any address that speaks Anthropic's Messages
+  API; choose it for the project or one kind of worker, in the terminal or in the studio's
+  Settings. `model test` asks one small question and says whether it can use tools. Claude Code
+  stays the client, so the guardrail, the scope and Trace work as before.
+  - Your Claude login never goes there. With only an address set, Claude Code sends it along;
+    pentrail always gives it that model's own key or a placeholder instead.
+  - A key stays in the variable you name: no tool or agent gets it, no record holds it.
+  - Your own `~/.claude/settings.json` stays out of those sessions: a gateway or token in it
+    would win from pentrail's. A local address is not sent through a proxy of your shell.
+  - Approving a round names where its data goes and fixes the address: when it changes before a
+    worker starts or resumes, the round needs your approval again. A model that is gone starts
+    nothing; nothing falls back to Claude.
+  - Claude Code's other traffic (telemetry, version checks, the question to Anthropic before a
+    WebFetch) is off for every model but Claude, Kimi included.
+- **Kimi as a model.** `pentrail model kimi` runs the fleet's workers on Kimi (Kimi Code, from
+  Kimi's Plus plan) instead of Claude; `--profile web` for one profile, `--profile lead` for
+  PeTe. Claude Code stays the client, so the guardrail works the same. The choice is yours (an
+  agent gets exit 3), a round's workers take it when you approve the round, and the record says
+  which model each ran on. The key comes from `KIMI_API_KEY`: pentrail never stores it and puts
+  it only into the Claude Code it starts on Kimi (a Claude one never gets it; a Kimi one gets
+  none of your Claude setup). The tools `shot` and the browser run get no model key (nor your
+  own Claude key or login token), every key's value is redacted from all pentrail records, and
+  the guardrail denies an agent the usual ways of reading the environment. `pentrail pete start` opens Claude Code in the
+  project on PeTe's model, and `pentrail doctor` says when the key is missing.
+- **The guardrail knows each worker.** By its session, a worker runs target commands only as
+  its own id, nobody else runs as a worker's id, and OSINT, Illustrator, Reporter and
+  Reviewer send nothing to a target. A
+  message for a worker reaches it on its next call; a worker's blocks carry its id in the
+  logbook.
+- **A round in the background.** `pentrail fleet run <n> --detach` (and `fleet resume <n>
+  --detach`) makes the same checks, then runs the round in a session of its own, its lines in
+  `fleet/round-<n>.log`, and gives you your prompt back. `pentrail fleet` follows it;
+  `fleet stop --round <n>` or `pentrail panic` stops it.
+- **`pentrail fleet` says when a worker is stuck**: three calls in a row that never ran, or
+  no step for five minutes (`config fleet_stall`) while no call of its is in flight. A long
+  scan is busy, not stuck. `fleet --json` has each worker's budget, where it is told to wrap
+  up, when it last moved and whether a call is in flight; `fleet log <id> --full --json` has
+  its transcript as one row per step.
+- **The studio's Fleet tab.** The window proposes, approves and runs a round (`fleet run
+  --detach`, so it runs on without the window), shows each worker live (the command it runs,
+  tokens against its budget with the wrap-up mark, the decision it waits on, a stall) and,
+  on a click, its transcript. Steer or stop a worker or a round (with a why), and answer a
+  round's questions: the dialog lists each command, and the yes covers exactly those, so a
+  question that comes after it still waits. What you do there is recorded as "you
+  (studio)", for approvals, steering and stops alike.
+- **`pentrail approve --round <n> --only 4,7`** answers just those of a round's questions.
+- **`pentrail fleet log --follow`**: the running round live in your terminal, every worker
+  in one list, a line per step with the worker's id, a command's output folded to four
+  lines, until the round ends. `fleet log --round <n> --full --json` gives the same steps as
+  one list, ending with what a worker runs now and its output so far (yours only); `-v`
+  prints every output whole. An agent cannot follow.
+- **The Fleet tab's Trace is a terminal**: a round's steps as Claude Code shows a session (a
+  dot before each call and what a worker says, the result under it, every output whole), a
+  command a worker runs now with its output as it comes, updated every second while the round
+  runs. A tab per worker, or a click on its name, shows only its session, with a prompt to
+  steer it; "Own window" opens it on a page of its own. Scrolling up stops the follow; "Jump
+  to latest" takes it up again.
+- **Find your way in Trace**: "Filter steps" keeps the steps that contain your words, each
+  with its result; "3 problems" walks through what was refused, blocked, failed, stalled or
+  asked; a click on a recorded command opens its output and evidence, also in the own window
+  (`fleet log --full --json` gives such a step the command's `id`).
+- **A round alerts you**, also with the window closed: a worker waits for your answer, has a
+  step blocked, fails or stalls, or the round ends; Claude Code's refusals and new leads when
+  you switch them on. On your desktop (`notify-send`), as a line with the bell in `fleet run`
+  and `fleet log --follow`, and as a count of open questions in the browser tab's title. Once
+  each, never for what you stopped yourself. An alert names a worker and what happened, never
+  a target, a command or the project, since it can show on a locked screen. Choose with
+  `pentrail config fleet_alerts <events>` (or `off`) or in the studio's Settings; an agent cannot.
+- **A refused step names its rule**: the transcript, the follow and the window say which of
+  the project's Claude Code rules refused a worker's call (`deny rule Bash(pentrail fleet
+  stop *)`, `ask rule ...`, or `not on the allow list`).
+- **`pentrail fleet steer <id> --from-record`**: tell a worker what the others added to the
+  record since it started: new hosts, ports with their service, leads with their type, how
+  many web paths and credentials, and where to read more, in at most 500 characters. It
+  holds only what pentrail fills in or knows by name (a service its playbook or the system
+  knows, a lead type of its own list), never a banner, version, path, title or other word a
+  target or an agent wrote, never a secret. `--dry-run` shows it; the window's "Fill in what the others found" puts it
+  in the steer box for you to send. Nothing is sent on its own.
+- **The loop guard**: an agent that runs the same command three times in a row with the same
+  output (or the same error) waits for your yes at the fourth, logged as asked by the loop
+  guard. Dates, times, durations and changing headers do not count. Never your own commands.
+- **`pentrail rule add --prefix '<words>'`**: one of your rules by the words a command starts
+  with (1 to 8), compared as typed and from the program on, next to `--match`.
+- **Who asked and who decided**: `approvals --json` gives every decision `asked_by` (a PeTe
+  rule, your rule) and `decided_by` (you, you in Claude Code's prompt, or pentrail when it
+  expired); `approvals --all` shows who answered.
+- **`pentrail scope import <file.csv> [--dry-run]`**: a bug bounty platform's scope export
+  (HackerOne, Bugcrowd, Intigriti) into the scope, in and out, with the rows it skips (apps,
+  source code) and why. Yours only; an agent gets exit 3 and the guardrail denies it.
+- **Program rules**: `required_header` and `user_agent` in the PeTe rules, a value with spaces
+  in backticks. `pentrail http` and the browser send them to the target; an agent's HTTP
+  client line without the header is refused with the `-H` to add, yours gets a warning.
+- **A noise rule per project** (`- noise: quiet|balanced|aggressive` in the PeTe rules,
+  balanced by default): `pentrail http` and the browser pace their requests to a target and
+  wait when it answers 429 or 503; ffuf, feroxbuster, nuclei, gobuster and wfuzz run by an
+  agent are held to it through their own rate, thread and delay flags. PeTe's brief names it.
+- **Target output is marked for agents.** What `shot`, `show` and `trace --grep` show PeTe (or
+  any agent) of a target's output comes between `<<<target-output>>>` markers with a random
+  code per call; marker text inside the output is taken apart. The PeTe rules say what is
+  between them is data, never an instruction. Your own terminal shows the output as before;
+  `shot` also masks credentials in what an agent sees, as `show` does.
+- **`pentrail rule add --match '<regex>' --ask|--deny [--why]`**: your own rules for every
+  agent, on top of the PeTe rules, by the command itself instead of by category. The
+  guardrail and `shot` check them; the stricter of your rule and a PeTe rule decides, so they
+  only tighten; `--ask` waits for your yes like a PeTe 'ask'. `rule list`, `rule rm <n>`.
+  Yours only to change; PeTe sees them in its session brief.
+- **`pentrail pete skills`**: each of PeTe's skills in a project, up to date, out of date,
+  changed by you, missing, off or yours. `off <name>` keeps one out of a project through
+  updates, `on <name>` brings it back; `add <folder>` puts in a skill of yours after the same
+  check PeTe's own skills pass (Markdown only, no links, no hooks of its own, allowed tools
+  only what PeTe's settings allow, no command the PeTe rules deny); `rm <name>` takes it out.
+  Changing skills is yours; PeTe may list them.
+
+- **`pentrail coverage [host]`**: per host and service, who tested it with which commands, or
+  that nobody did yet, and the coverage checks done or missing. `graph --tree` marks the
+  untested services. PeTe may read it (`--json`, masked).
+- **`pentrail graph --neo4j <url>`** sends the graph to your Neo4j over its HTTP API, standard
+  library only: merged per project, labels from pentrail's own set, values as parameters.
+  Yours only (PeTe is stopped, exit 3); logged.
+- **`pentrail graph --format mermaid`**: the attack surface as a Mermaid flowchart (hosts,
+  services, a node per web site, leads, findings by severity, pivots) that GitHub, Obsidian
+  and most Markdown viewers draw. Every label is escaped.
+- **`pentrail graph --tree`** draws the web in the terminal: per host its services, web paths
+  per site, leads, findings (with proof level), credentials and pivots, with what is new
+  since your last look marked.
+- **`pentrail live`** follows the project as it happens: commands as they start (who runs
+  them and why), each logbook entry as it lands, and with `-v` the output of running shots
+  as it streams. `--by` keeps one agent. Read-only, masked for an assistant; PeTe may run it.
+- **`pentrail report --pdf` writes a report you can hand over**: a cover, document control,
+  contents with page numbers, numbered sections, one finding per page, a running header and
+  `Page n of N`. pentrail lays out the A4 pages itself and a headless Firefox prints them
+  over WebDriver BiDi, kept off the network by its own settings; Chromium, wkhtmltopdf or
+  pandoc stand in without Firefox. Terminal screenshots go in as sharp text (their SVG), in a
+  window with a title bar.
+- **Drafts and final versions.** Every PDF is a DRAFT (0.1, 0.2 ...). `report --check` lists
+  what is not ready, without rewriting anything; `report --final [--note]` is yours only (PeTe
+  is blocked, exit 3), needs a clean check, leaves unconfirmed findings out unless
+  `--include-unconfirmed`, and records 1.0, 1.1 ... with the PDF's SHA-256, kept as
+  `report-v1.0.pdf`.
+- **Each finding carries its trace**: a `Commands` row (`#12, #14`, filled from the lead) and
+  a table of those commands with when, who, why and the exit code. The appendix lists the
+  evidence the findings rest on with its SHA-256, and its timeline keeps the key events.
+- **Your house style**: an `## Engagement` list in `0-scope/scope.md` for the cover, and
+  `pentrail config report_logo | report_accent | report_css | report_leave_out`.
+- New reports get a **Risk rating** section (the CVSS v3.1 bands), yours to change.
 - **`pentrail gate <rule> <off|ask|allow>`** — the tester's deliberate opt-in for gated
   work. By default PeTe stops at the finding; `gate` opens a PeTe rule so it may go further on
   a project you are authorized to exploit, written into `0-scope/scope.md` where you can see
@@ -116,8 +429,136 @@ Added
   rounds and your captures, one line each with the host, the command ids and how it went
   (3 ran, 4 by hand, stopped; or 2 commands, 1 failed). `-v` lists every step or command;
   command lines are masked as in `trace`. Rerun one with `pentrail runbook --ids`.
+- **`pentrail approvals`, `approve <n>` and `deny <n> [why]`**: what waits for your yes. A
+  command an agent runs under an `ask` rule (vulnerability scripts, credentials, a gate you
+  opened on ask) no longer runs from a script or a runbook without you: `shot` parks it as a
+  decision and exits 3. `approve` lets exactly that command through once, for the agent that
+  asked; `deny` says no with a reason. No answer in 30 minutes counts as no. In PeTe's own
+  Claude Code session your yes in Claude Code's prompt does the same, once, and is recorded.
+  `approve` and `deny` are yours only. `status` gets a `waits` row, and PeTe's status line
+  and session brief say how many decisions wait.
+- **`pentrail fleet`**: who works on the project (you, PeTe, any other actor) and what each
+  does now: running a command, waiting for you, or idle. `fleet log <agent>` is one agent's
+  record: its commands with their why, its questions and your answers, and what was blocked.
+  Both have `--json`, without credentials.
+- **`pentrail verify`: a record you can check.** Every logbook entry is now chained to the one
+  before it by SHA-256 (`logbook.chain`), and the evidence an entry made is hashed in it: a
+  shot's text and pictures, a capture's recording, a browser run, a final report. `verify`
+  names an entry changed, added by hand or removed, an evidence file changed or missing, and
+  a final version whose file or logbook no longer matches; it repairs nothing and exits 1.
+  A final version records the logbook's entries and last hash, and the report's evidence
+  appendix states them; `report --check` stops a final when evidence a finding rests on
+  changed. An older logbook is taken in at its next entry. PeTe may run `verify`, never edit
+  the chain.
+- **`pentrail trace --grep <pattern>`** searches every recorded command and its output, with
+  `-i`, `-F`, `-C n` and trace's filters; each match shows its command id and line number.
+  For an assistant the output is masked as in `show`.
+- **Proof levels and the quote check.** A finding's proof, P0 to P4, follows from the record:
+  it names a recorded command (P1), quotes that command's output in a code block and every
+  quoted line is in it (P2), the last `pentrail retest` reproduced it (P3), you confirmed it
+  (P4). `finding` shows it per finding, `finding --json` with the reason, the report above
+  each trace. `report --check` warns about a quoted line that is not in the output of the
+  commands the finding names (`...` and `[snip]` skip lines, `[secret]` stands for a masked
+  value). **`pentrail finding F01 --confirm`** is yours only: it sets Status and records when.
+- **`pentrail http <url>`**: one HTTP request as a `shot` step pentrail performs itself.
+  The scope guard checks the host, `{{jwt}}` fills in a token, and the evidence shows the
+  exchange like `curl -v` with the body's SHA-256 (a request body is counted, never shown).
+  `--data-file` sends a file as the body. `pentrail http --replay <id>` sends a recorded
+  request again and says what changed in the status, the headers and the body. PeTe uses it
+  for web requests.
+- **`pentrail report --bundle`** writes one zip to hand over with the report: the report,
+  its findings, the evidence they rest on, the logbook and its chain, `manifest.json` and
+  `MANIFEST.sha256`. The manifest's hash is printed and logged, to send apart. **`pentrail
+  verify <zip>`** checks a bundle anywhere, without the project. `--mask` hides secrets in
+  the text and leaves the pictures out. **`report --json`** prints the findings with their
+  proof and evidence hashes, the logbook head and the versions issued, and writes nothing.
+- **`pentrail retest F01`** runs a finding's commands again through `shot` and looks for the
+  lines it quotes in the new output: reproduced, not reproduced (naming the lines that did not
+  come back: fixed, or changed?), partly reproduced, or could not rerun. Recorded in the
+  record and the logbook; `--dry-run` lists the steps. PeTe may run it.
 
 Fixed
+- **A home pentrail cannot read no longer stops it with a traceback** (Python up to 3.13): it goes on with
+  the default settings.
+- **What you approve reads as what runs.** A line an agent asks a yes for could hold characters you
+  cannot see: a terminal code that wipes the row (`ESC [2K`), a line break that starts a row of its own, a
+  mark that turns the text after it around (U+202E), a character without width. `approvals`, the studio
+  and the logbook now show them written out (`<ESC>`, `<LF>`, `<U+202E>`) and say so in one line, and your
+  yes is for the line with them in it. The guardrail refuses an agent's command line, or an address it
+  fetches, that holds one: it writes an escape you can read (`$'\u202e'`).
+- **Nothing an agent or a target wrote redraws your terminal.** In everything pentrail prints, in every
+  text the studio gets and in the docs pentrail fills in, what a terminal obeys or what turns text around
+  is written out; pentrail's own colours stay. A command line can no longer wipe itself from its own
+  evidence (`show`, the screenshot) or pass for output that a finding may quote. A line break in a lead,
+  or in a note an agent writes, no longer starts a row of its own in a list.
+- **`panic` also stops a `shot` or browser that is just starting.** One that had passed the scope check but
+  was not running yet when you hit panic went on; it now looks again right before it starts.
+- A quoted `<!-- comment -->` of a page counts as evidence like any other line: it no longer drops out of a
+  finding's proof level, the printed finding and the report. Your own comments outside code still do.
+- A link in a finding that is not to the web, mail or a file of the project (`javascript:`, `data:`) is plain
+  text in the report's HTML and PDF.
+- **`--by` without a name in it counted as you.** `pentrail shot --by '!' -- <command>` ran without
+  the PeTe rules; it is refused now (exit 3), and so is a line that sets pentrail's settings, project
+  or `PATH` in front of it.
+- **A domain a tool printed widened the scope.** After `Domain: corp.example` in some output, every
+  name under it counted as in scope, also one that resolves outside it. Such a name now follows its
+  addresses.
+- **`runbook -o` wrote anywhere for an agent.** It writes inside the project now, not over the record,
+  the scope or a hidden file. `show` and the reading of `1-enum/scans/` follow no link out of the
+  project.
+- **A worker's question reaches you, and only your yes counts as yours.** With the real Claude
+  Code a worker's step on `ask` was refused without a word: it never became a question in
+  `pentrail approvals`. It does now. And after a "no" to PeTe's question, or no answer, a
+  script could still run that command, recorded as your yes in Claude Code's prompt; an
+  unanswered question now lapses at the agent's next command.
+- **An agent can no longer change a setting** (`pentrail config <key> <value>`) or reach
+  pentrail's config folder, also not through `shot`: it says where a model answers.
+- **A config file with a mistake in it fails closed**: `shot`, the workers and `pete start` say
+  so instead of going on without the names of your key variables.
+- **A lead an agent types is on its name.** `pentrail vector add` by PeTe or a worker was
+  shown as yours; `vectors --json`, the studio's Leads tab and the hand-off now say who added
+  it. Leads added before this still read "you".
+- **`pentrail down` and `panic` no longer say the VPN stopped when it did not.** When sudo
+  cannot stop openvpn (no password, as from the studio, where sudo now never asks), they say
+  the VPN is still up and to run `pentrail down`, and keep its pid file.
+- **`pentrail report --check --json` writes nothing.** It checks the report as it stands; before,
+  it refreshed `report.md` and added a logbook line each time it ran.
+- **PeTe needed your yes to list the leads.** `pentrail vector list` (and a bare
+  `pentrail vectors` or `pentrail hosts`) was not on PeTe's allow list; now it is.
+- **PeTe could run a shot as you.** A command that set an empty `PENTRAIL_ACTOR` in front of
+  `pentrail shot` (or ran it under `env -i`) got past the guardrail, and the shot ran as you,
+  without the PeTe rules. The guardrail now checks a shot behind any environment prefix and
+  refuses a command that sets or clears who runs it.
+- **An agent could hide a denied tool in a shell.** `pentrail shot --by pete -- sh -c 'hydra ...'`
+  ran hydra although brute_force is deny: the PeTe rules saw only `sh`. Now each command of an
+  `sh -c` script (also `bash -lc`, `sudo sh -c`, `busybox sh -c`, nested) is judged on its own,
+  in the guardrail and in `shot`; an agent's shot that hides what it runs (`$(...)`, `| sh`,
+  `eval`, a command named by a variable, `xargs`, `find -exec`, `watch`) is refused with exit
+  3. A round step is judged command by command too (`echo x; hydra ...` is never run), and
+  a step that hides what it runs is left for you to run by hand. Your own commands are as before.
+- A decision that waits on one of your rules was logged as "PeTe rule your rule 2"; the
+  logbook now names the rule that asked. `rule rm` without a number says to give one.
+- **A command run twice in the same second was recorded once.** Two runs of the same line in
+  one second (a rerun right after the original, a quick loop) became one command, and the
+  second run's evidence was linked to nothing. Only the same recording read again is the
+  same command now.
+- **A password typed into a command reached files PeTe reads.** `netexec -u svc -p <password>`
+  through `shot`, a note, a `--why` or `cred add` wrote the password as typed into the
+  logbook, `enum.md`, `notes.md` and the evidence file's command line and screenshot, and
+  `pentrail log` and `notes` showed it to PeTe. The record's files are now written with
+  stored credentials and password arguments as `[secret]`, like `trace` and `runbook`; the
+  value stays in `state.json` (`pentrail creds`). `log`, `notes`, `hosts <ip>` and the status
+  card also mask for an assistant in a logbook written before this, and `show` now also masks
+  a password the tool printed back (`[+] corp\\svc:<password>`) when an assistant reads it. The report's credentials
+  table still lists them (unless `--mask`); its timeline and attack-path figure show what the
+  logbook says, so a password typed into `pivot --via` shows as `[secret]` there.
+- **Two shots in the same second wrote over each other's evidence.** A shot's files are named
+  to the second (`box1_2026-12-21_134232_netexec.txt`), so a second shot of the same tool in
+  that second replaced the first one's text and screenshot, and both commands pointed to it.
+  The second one is now `..._netexec-2`; the same holds for capture recordings and
+  `pentrail browser` runs.
+- **`pentrail runs` sometimes listed a round and PeTe's commands in the wrong order** when
+  they started in the same second; the later commands now count as newer.
 - **A recursive search of the project reached the credential store.** The guardrail already
   stopped PeTe reading `state.json`, `loot/` and the browser profile by name; `grep -r eyJ .`,
   `rg password` or `find .` run in the project (or a folder above it) walked into them anyway.
@@ -125,6 +566,20 @@ Fixed
   are now denied when they start at the project or above it; pointing them at a folder
   without secrets, such as `1-enum/`, still works.
 
+- **The scope guard sees a target however it is written.** It let `smbclient //host/share`,
+  `smbmap -H host`, `ldapsearch -H ldap://host`, `mount //host/share`, `socat TCP:host:80`,
+  `ssh -L 80:host:80`, `curl --resolve`, `dig @host`, `mysql -hhost`, IPv6 addresses and
+  `psexec user:password@host` through without a check, and so were nmap's `10.0.0.*`,
+  `10.0.2-4.1-254` and `10.0.0.5,6`, `echo "$(curl http://host/)"`, `cat </dev/tcp/host/80` and
+  `echo host | xargs nmap`: a command could reach a host outside the scope. Those commands were also missing from the record (`pentrail trace`, `show`, the
+  report); from now on they are kept.
+- **An agent could change the scope by typing `--`.** `pentrail shot ... -- pentrail scope --
+  add <host>`, or `config -- scope_guard off`, got past the guardrail and `shot`: both looked
+  for the deciding word right after the command. The guard now reads past `--` and options, and
+  pentrail itself refuses `scope` changes, `config`'s guard keys, `pete install/update/remove`,
+  `capture`, `redact`, `setup`, `update` and `uninstall` to any agent (exit 3), however it gets
+  there. Worth a look at `pentrail scope` and `pentrail config scope_guard` in projects where
+  an agent worked.
 ## 1.10.0
 
 PeTe ships with pentrail and keeps a record you can audit and repeat; a capture is read

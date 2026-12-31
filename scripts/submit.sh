@@ -22,7 +22,7 @@ ask() {
   case $a in y|Y|yes|j|J|ja) return 0;; *) return 1;; esac
 }
 checks() {
-  say "checks: compile, then the test suite (about a minute, quiet until it is done)"
+  say "checks: compile, then the test suite (several minutes, quiet until it is done)"
   python3 -m py_compile pentrail.py
   python3 -m unittest discover -s tests -q </dev/null      # tests never read your keyboard
 }

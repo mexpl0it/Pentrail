@@ -41,5 +41,5 @@ pentrail show <old-id> -n 0 > /tmp/old.txt; pentrail show <new-id> -n 0 > /tmp/n
 ```
 
 Report per finding: still there (with the new id), fixed (what changed in the output), or
-inconclusive (and why). Update the lead: `pentrail vector done <id>` when the fix holds.
+inconclusive (and why). Update the lead: `pentrail vector done <id> <why (#12)>` when the fix holds.
 Record the retest: `pentrail note -t <host> "retest of F01: fixed, #31 shows ... (was #15)"`.

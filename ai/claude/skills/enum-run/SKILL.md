@@ -84,7 +84,10 @@ pentrail shot -q --by pete --why "round 3: users and shares via a null session" 
   also in a new session.
   `pentrail runs` lists the round as one line with its ids; `runs -v` shows each step.
 
-- Exit 3: blocked. Stop that step, report it, go on with the rest.
+- Exit 3: blocked. Stop that step, report it, go on with the rest. `WAITS FOR YOU (decision
+  <n>)` is not a block but a question: name it in the round's summary ("decision <n> waits:
+  `pentrail approve <n>` in your terminal, or in the studio") and run the step again once the
+  tester answered.
 - Never more than the round that was approved. A new idea mid-round goes in the next one.
 
 ## 5. Record the results
@@ -93,7 +96,7 @@ After each step: 2-4 lines for the tester (what, what it means, what it opens up
 the record:
 - a lead: `pentrail vector add "<lead> (#<id>)" -t <type>`
 - a dead end: `pentrail note -t <host> "<step>: nothing, <evidence> (#<id>)"`
-- a lead settled: `pentrail vector dead|done <id>`
+- a lead settled: `pentrail vector dead|done <id> <why (#12)>`
 
 ## 6. Summarise, re-plan, stop
 
